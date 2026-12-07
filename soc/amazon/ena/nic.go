@@ -44,6 +44,7 @@ type NIC struct {
 	// to use is tracked by txNext; completions move txTail forward.
 	// We size the pool the same as sq depth so enqueues don't block
 	// until we've filled the queue.
+	txMu   sync.Mutex // serializes TX submissions and completion reclamation
 	txBufs []txBuf
 	txNext uint16
 	txTail uint16 // outstanding head: bufs below this are reclaimed
@@ -102,7 +103,7 @@ func NewNIC(dev *Device, cfg NICConfig) (*NIC, error) {
 	const adminVec uint32 = 0
 	for _, vec := range []uint32{adminVec, txVec, rxVec} {
 		if err := dev.SetMSIXVector(int(vec), MSIXVectorBase+uint8(vec)); err != nil {
-			log.Printf("ena.NIC: SetMSIXVector(%d) failed: %v", vec, err)
+			return nil, fmt.Errorf("program MSI-X vector %d: %w", vec, err)
 		}
 	}
 	log.Printf("ena.NIC: MSI-X entries pre-programmed (admin=IDT%d, tx=IDT%d, rx=IDT%d)",
@@ -219,6 +220,9 @@ func (n *NIC) Tx(frame []byte) {
 		return
 	}
 
+	n.txMu.Lock()
+	defer n.txMu.Unlock()
+
 	// Reap finished TX completions before picking a slot — otherwise
 	// we could think the ring is full when in fact the device already
 	// acked half of it. This also lets Tx be called from a goroutine
@@ -241,7 +245,7 @@ func (n *NIC) Tx(frame []byte) {
 	n.txNext++
 }
 
-// reclaimTx polls the TX CQ and marks completed slots free.
+// reclaimTx polls the TX CQ and marks completed slots free. The caller holds txMu.
 // After reaping at least one completion, writes to the TX CQ's
 // interrupt-unmask register. This is NOT OPTIONAL even in polling
 // mode: the device gates subsequent TX servicing on this unmask
@@ -299,7 +303,9 @@ func (n *NIC) Run() error {
 		if !ok {
 			// Nothing on RX right now. Also drain TX to keep the
 			// ring from filling under send-only workloads.
+			n.txMu.Lock()
 			n.reclaimTx()
+			n.txMu.Unlock()
 			// Yield so the runtime can schedule other goroutines.
 			// Without this, a tight poll loop starves the DHCP
 			// client's retry timer.
