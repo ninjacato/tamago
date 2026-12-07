@@ -35,11 +35,12 @@ type IOCQ struct {
 // IOSQ is an I/O submission queue. Paired with an IOCQ.
 type IOSQ struct {
 	// Set by driver before CreateIOSQ:
-	Depth     uint16
-	EntrySize int // TX and RX SQ desc are both 16 B (not 64!)
-	Dir       uint8
-	Placement uint8 // PlacementHost | PlacementDevice
-	CQIdx     uint16
+	TracePackets bool // enable packet tracing for this queue
+	Depth        uint16
+	EntrySize    int // TX and RX SQ desc are both 16 B (not 64!)
+	Dir          uint8
+	Placement    uint8 // PlacementHost | PlacementDevice
+	CQIdx        uint16
 	// CompPolicy is the completion policy. 0=DESC (CQE per desc,
 	// default), 2=HEAD_ON_DEMAND, 3=HEAD (device writes SQ head to
 	// HeadWB on every sent packet). If not DESC, HeadWB must point
@@ -340,11 +341,12 @@ func (sq *IOSQ) RingDoorbell() {
 	// cache on DMA reads. No CLFLUSH needed. A simple SFENCE
 	// (wmb) ensures all prior stores are ordered before the
 	// doorbell.
-	count := uint32(sq.Tail) - uint32(sq.LastDoorbellTail)
 	wmb()
 	write32(sq.DoorbellAddr, uint32(sq.Tail))
-	RingLog.Logf("ena.ring SQ doorbell: addr=0x%x tail=%d n=%d",
-		sq.DoorbellAddr, sq.Tail, count)
+	if sq.TracePackets {
+		RingLog.Logf("ena.ring SQ doorbell: addr=0x%x tail=%d n=%d",
+			sq.DoorbellAddr, sq.Tail, sq.Tail-sq.LastDoorbellTail)
+	}
 	sq.LastDoorbellTail = sq.Tail
 }
 
@@ -373,8 +375,10 @@ func (sq *IOSQ) PostTxDesc(bufPhys uint64, bufLen uint16, reqID uint16) {
 	slot := int(sq.Tail&(sq.Depth-1)) * sq.EntrySize
 	EncodeTxDesc(sq.Entries[slot:slot+16], bufPhys, bufLen, reqID, sq.Phase)
 
-	RingLog.Logf("ena.TX desc: tail=%d slot=%d phase=%d reqID=%d len=%d phys=0x%x",
-		sq.Tail, slot/sq.EntrySize, sq.Phase, reqID, bufLen, bufPhys)
+	if sq.TracePackets {
+		RingLog.Logf("ena.TX desc: tail=%d slot=%d phase=%d reqID=%d len=%d phys=0x%x",
+			sq.Tail, slot/sq.EntrySize, sq.Phase, reqID, bufLen, bufPhys)
+	}
 
 	sq.Tail++
 	if sq.Tail&(sq.Depth-1) == 0 {

@@ -66,11 +66,12 @@ type txBuf struct {
 	used bool
 }
 
-// NICConfig configures queue depths.
+// NICConfig configures the ENA I/O queues.
 type NICConfig struct {
-	RxDepth   uint16 // must be power of 2
-	TxDepth   uint16 // must be power of 2
-	RxBufSize uint16 // per-RX-buffer size in bytes (e.g. 2048)
+	TracePackets bool   // record per-packet descriptors, completions and doorbells in RingLog
+	RxDepth      uint16 // must be power of 2
+	TxDepth      uint16 // must be power of 2
+	RxBufSize    uint16 // per-RX-buffer size in bytes (e.g. 2048)
 }
 
 // NewNIC creates a NIC on the given Device. The device must already
@@ -126,10 +127,11 @@ func NewNIC(dev *Device, cfg NICConfig) (*NIC, error) {
 	// CREATE_SQ status=6 (UNKNOWN_ERROR), so DESC (one CQE per
 	// descriptor) is the only supported option.
 	n.txSQ = &IOSQ{
-		Depth:     cfg.TxDepth,
-		Dir:       SQDirectionTX,
-		Placement: PlacementHost,
-		CQIdx:     n.txCQ.Idx,
+		TracePackets: cfg.TracePackets,
+		Depth:        cfg.TxDepth,
+		Dir:          SQDirectionTX,
+		Placement:    PlacementHost,
+		CQIdx:        n.txCQ.Idx,
 	}
 	if err := dev.CreateIOSQ(n.txSQ); err != nil {
 		return nil, fmt.Errorf("CreateIOSQ(TX): %w", err)
@@ -147,10 +149,11 @@ func NewNIC(dev *Device, cfg NICConfig) (*NIC, error) {
 	n.rxCQ.SetNUMA(0)
 
 	n.rxSQ = &IOSQ{
-		Depth:     cfg.RxDepth,
-		Dir:       SQDirectionRX,
-		Placement: PlacementHost,
-		CQIdx:     n.rxCQ.Idx,
+		TracePackets: cfg.TracePackets,
+		Depth:        cfg.RxDepth,
+		Dir:          SQDirectionRX,
+		Placement:    PlacementHost,
+		CQIdx:        n.rxCQ.Idx,
 	}
 	if err := dev.CreateIOSQ(n.rxSQ); err != nil {
 		return nil, fmt.Errorf("CreateIOSQ(RX): %w", err)
@@ -258,7 +261,9 @@ func (n *NIC) reclaimTx() {
 		if !ok {
 			break
 		}
-		RingLog.Logf("ena.TX cdesc reaped: reqID=%d status=0x%x", reqID, status)
+		if n.txSQ.TracePackets || status != 0 {
+			RingLog.Logf("ena.TX cdesc reaped: reqID=%d status=0x%x", reqID, status)
+		}
 		n.txBufs[reqID&(depth-1)].used = false
 		n.txTail = reqID + 1
 	}
