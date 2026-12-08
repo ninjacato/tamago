@@ -101,6 +101,15 @@ var (
 	// Idle is an optional function which can be set to implement CPU idle
 	// time management.
 	Idle func(until int64)
+	// WakeIdle is an optional function which the runtime calls when a CPU
+	// waiting in Idle may have something to do. It should make Idle return
+	// on such CPUs (e.g. with an inter-processor interrupt). urgent is set
+	// when the CPU has to act (the world is being stopped or the collector
+	// wants a worker there) and clear when a goroutine became runnable or
+	// a timer changed, which the calling CPU will otherwise handle itself.
+	// It can be called on any stack and with scheduler locks held, so it
+	// must not allocate, block or grow the stack.
+	WakeIdle func(urgent bool)
 
 	// ProcID is an optional function which can be set to provide the
 	// processor identifier for tracing purposes.
