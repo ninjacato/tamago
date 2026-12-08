@@ -411,6 +411,14 @@ func (cq *IOCQ) PollTxCompletion() (reqID uint16, status uint8, ok bool) {
 	return rID, st, true
 }
 
+// Pending reports whether the device has posted a completion that has not
+// been consumed yet. It does not consume it.
+func (cq *IOCQ) Pending() bool {
+	slot := int(cq.Head&(cq.Depth-1)) * cq.EntryWord * 4
+	w0 := atomic.LoadUint32((*uint32)(unsafe.Pointer(&cq.Entries[slot])))
+	return uint8(w0>>24)&0x01 == cq.Phase
+}
+
 // PollRxCompletion returns the next RX completion from an IOCQ, or
 // (_, false, nil) if no completion is available. reqID identifies the
 // buffer that received this packet; length is how many bytes landed

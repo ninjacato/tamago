@@ -57,8 +57,13 @@ type NIC struct {
 	txCompleted atomic.Uint64
 
 	rxHandler atomic.Pointer[func([]byte)]
-	stop      chan struct{}
-	stopOnce  sync.Once
+
+	ioInterrupts  <-chan struct{}
+	irqWakes      atomic.Uint64
+	watchdogWakes atomic.Uint64
+	watchdogWork  atomic.Uint64
+	stop          chan struct{}
+	stopOnce      sync.Once
 }
 
 type rxBuf struct {
@@ -78,6 +83,15 @@ const (
 	// idleRearmPolls is how many consecutive empty polls pass between
 	// precautionary interrupt-unmask writes while the NIC is idle.
 	idleRearmPolls = 64
+	// With an interrupt channel, Run parks after parkAfterPolls consecutive
+	// empty polls. Polling a little longer first keeps a burst that is
+	// still in progress from paying a park and wake per packet.
+	parkAfterPolls = 256
+	// The watchdog wakes a parked Run in case an interrupt notification
+	// is late or lost. It starts at watchdogMin after traffic and doubles
+	// up to watchdogMax while the NIC stays quiet.
+	watchdogMin = time.Millisecond
+	watchdogMax = 128 * time.Millisecond
 	// txFullTimeout bounds the wait for a free slot on a full TX ring.
 	txFullTimeout = 100 * time.Millisecond
 )
@@ -94,6 +108,14 @@ type NICConfig struct {
 	RxDepth      uint16 // must be power of 2
 	TxDepth      uint16 // must be power of 2
 	RxBufSize    uint16 // per-RX-buffer size in bytes (e.g. 2048)
+
+	// IOInterrupts, if set, receives a value after the TX or RX queue
+	// raised an interrupt; notifications may be coalesced. Run then
+	// blocks on it while the NIC is idle instead of polling. Use a
+	// buffered channel and send without blocking, from a context where
+	// the scheduler may be entered (never from the interrupt handler).
+	// Nil selects continuous polling.
+	IOInterrupts <-chan struct{}
 }
 
 // NewNIC creates a NIC on the given Device. The device must already
@@ -111,7 +133,7 @@ func NewNIC(dev *Device, cfg NICConfig) (*NIC, error) {
 		cfg.RxBufSize = 2048
 	}
 
-	n := &NIC{dev: dev, stop: make(chan struct{})}
+	n := &NIC{dev: dev, stop: make(chan struct{}), ioInterrupts: cfg.IOInterrupts}
 
 	// MSI-X vectors: admin/AENQ owns 0, IO rings start at 1. Some
 	// drivers share a single vector between a ring's TX and RX CQs;
@@ -338,6 +360,11 @@ type Counters struct {
 	TxPackets   uint64 // frames posted to the TX ring
 	TxCompleted uint64 // TX completions reaped
 	TxDrops     uint64 // frames dropped on a full TX ring
+
+	// Interrupt mode only.
+	IRQWakes      uint64 // parks ended by an interrupt notification
+	WatchdogWakes uint64 // parks ended by the watchdog timer
+	WatchdogWork  uint64 // watchdog wakes that found completions waiting
 }
 
 // Counters returns the NIC's cumulative packet counts.
@@ -347,7 +374,19 @@ func (n *NIC) Counters() Counters {
 		TxPackets:   n.txPackets.Load(),
 		TxCompleted: n.txCompleted.Load(),
 		TxDrops:     n.txDrops.Load(),
+
+		IRQWakes:      n.irqWakes.Load(),
+		WatchdogWakes: n.watchdogWakes.Load(),
+		WatchdogWork:  n.watchdogWork.Load(),
 	}
+}
+
+// txCompletionPending reports whether the TX CQ holds an unreaped completion. Senders
+// reap under txMu too, so the queue head is only stable with it held.
+func (n *NIC) txCompletionPending() bool {
+	n.txMu.Lock()
+	defer n.txMu.Unlock()
+	return n.txCQ.Pending()
 }
 
 // reclaimTx polls the TX CQ and marks completed slots free. The caller holds
@@ -423,9 +462,15 @@ func (n *NIC) Stop() {
 // interrupt-unmask register is written once per drained burst rather than per
 // packet.
 //
-// Run never blocks: between polls it yields with runtime.Gosched. Its P is
-// therefore never idle and never steals work from other Ps, so every other
-// goroutine in the program must yield rather than busy-wait.
+// Without NICConfig.IOInterrupts, Run never blocks: between polls it yields
+// with runtime.Gosched. Its P is then never idle and never steals work from
+// other Ps, so every other goroutine in the program must yield rather than
+// busy-wait.
+//
+// With IOInterrupts, Run parks once the NIC has been quiet for
+// parkAfterPolls polls. Before parking it unmasks both queues and looks once
+// more for a completion that arrived while they were masked. It is woken by
+// the interrupt notification, or by a watchdog timer as a safety net.
 func (n *NIC) Run() error {
 	refillThreshold := n.rxSQ.Depth / rxRefillDivider
 	if refillThreshold == 0 {
@@ -435,11 +480,26 @@ func (n *NIC) Run() error {
 	var owed uint16 // reposted descriptors the device hasn't been told about
 	var idlePolls int
 
+	var watchdog *time.Timer
+	watchdogInterval := watchdogMin
+	watchdogWoke := false
+	if n.ioInterrupts != nil {
+		watchdog = time.NewTimer(watchdogMax)
+		defer watchdog.Stop()
+	}
+
 	for {
 		select {
 		case <-n.stop:
 			return nil
 		default:
+		}
+
+		if watchdogWoke {
+			watchdogWoke = false
+			if n.rxCQ.Pending() || n.txCompletionPending() {
+				n.watchdogWork.Add(1)
+			}
 		}
 
 		handler := n.rxHandler.Load()
@@ -477,8 +537,11 @@ func (n *NIC) Run() error {
 
 		// Keep the TX ring from filling under send-heavy workloads.
 		n.txMu.Lock()
-		n.reclaimTx()
+		reaped := n.reclaimTx()
 		n.txMu.Unlock()
+		if work > 0 || reaped > 0 {
+			watchdogInterval = watchdogMin
+		}
 
 		if work == rxBudget {
 			// The CQ may hold more; go straight back to it.
@@ -498,10 +561,38 @@ func (n *NIC) Run() error {
 		}
 
 		idlePolls++
-		if idlePolls%idleRearmPolls == 0 {
-			unmaskIntrCQ(n.rxCQ)
-			unmaskIntrCQ(n.txCQ)
+		if watchdog == nil || idlePolls < parkAfterPolls {
+			if reaped > 0 {
+				idlePolls = 0
+			} else if idlePolls%idleRearmPolls == 0 {
+				unmaskIntrCQ(n.rxCQ)
+				unmaskIntrCQ(n.txCQ)
+			}
+			runtime.Gosched()
+			continue
 		}
-		runtime.Gosched()
+
+		// Park. The device masks a queue's interrupt when it fires, so
+		// unmask both first, then look again: a completion posted while
+		// a queue was masked raises no interrupt.
+		idlePolls = 0
+		unmaskIntrCQ(n.rxCQ)
+		unmaskIntrCQ(n.txCQ)
+		if n.rxCQ.Pending() || n.txCompletionPending() {
+			continue
+		}
+		watchdog.Reset(watchdogInterval)
+		select {
+		case <-n.stop:
+			return nil
+		case <-n.ioInterrupts:
+			n.irqWakes.Add(1)
+		case <-watchdog.C:
+			n.watchdogWakes.Add(1)
+			watchdogWoke = true
+			if watchdogInterval < watchdogMax {
+				watchdogInterval *= 2
+			}
+		}
 	}
 }
