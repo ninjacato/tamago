@@ -22,6 +22,9 @@ type IOCQ struct {
 	Dir       uint8  // SQDirectionTX | SQDirectionRX (we tell CQ)
 	MSIX      uint32 // MSI-X vector to bind, or 0 for polling
 
+	// Unmasks counts writes of the interrupt-unmask register.
+	Unmasks atomic.Uint64
+
 	// Set by CreateIOCQ on success:
 	Idx       uint16  // device-assigned CQ index
 	UnmaskReg uintptr // absolute address of interrupt-unmask reg
@@ -56,6 +59,9 @@ type IOSQ struct {
 	Entries      []byte
 	Tail         uint16
 	Phase        uint8
+
+	// Doorbells counts writes of the doorbell register.
+	Doorbells atomic.Uint64
 
 	// LastDoorbellTail tracks the tail value at our last
 	// RingDoorbell. Used to know which range of descriptor cache
@@ -327,6 +333,7 @@ func unmaskIntrCQ(cq *IOCQ) {
 	// settings" — the right combination for a polling path.
 	const intrUnmask = uint32(1<<30 | 1<<31)
 	write32(cq.UnmaskReg, intrUnmask)
+	cq.Unmasks.Add(1)
 }
 
 // RingDoorbell writes sq.Tail to the doorbell MMIO register.
@@ -337,6 +344,7 @@ func unmaskIntrCQ(cq *IOCQ) {
 // likewise uses a bare writel here.
 func (sq *IOSQ) RingDoorbell() {
 	write32(sq.DoorbellAddr, uint32(sq.Tail))
+	sq.Doorbells.Add(1)
 	if sq.TracePackets {
 		RingLog.Logf("ena.ring SQ doorbell: addr=0x%x tail=%d n=%d",
 			sq.DoorbellAddr, sq.Tail, sq.Tail-sq.LastDoorbellTail)
@@ -422,7 +430,9 @@ func (cq *IOCQ) Pending() bool {
 // PollRxCompletion returns the next RX completion from an IOCQ, or
 // (_, false, nil) if no completion is available. reqID identifies the
 // buffer that received this packet; length is how many bytes landed
-// in it.
+// in it. whole reports that the buffer holds a complete packet (both the
+// first and the last flag are set); the device clears one of them when a
+// packet is larger than the buffer and continues in the next one.
 //
 // Layout of struct ena_eth_io_rx_cdesc_base (16 B minimum; device
 // can write a 32 B extended format if negotiated, but 16 B is fine):
@@ -437,7 +447,7 @@ func (cq *IOCQ) Pending() bool {
 //	12  u16 sub_qid
 //	14  u8  offset
 //	15  u8  reserved
-func (cq *IOCQ) PollRxCompletion() (reqID, length uint16, ok bool, err error) {
+func (cq *IOCQ) PollRxCompletion() (reqID, length uint16, whole, ok bool, err error) {
 	entrySize := cq.EntryWord * 4
 	slot := int(cq.Head&(cq.Depth-1)) * entrySize
 	// Atomic loads, same rationale as PollTxCompletion. As in Linux's
@@ -446,8 +456,10 @@ func (cq *IOCQ) PollRxCompletion() (reqID, length uint16, ok bool, err error) {
 	w0 := atomic.LoadUint32((*uint32)(unsafe.Pointer(&cq.Entries[slot]))) // status word (phase at bit 24)
 	phase := uint8(w0>>24) & 0x01
 	if phase != cq.Phase {
-		return 0, 0, false, nil
+		return 0, 0, false, false, nil
 	}
+	const firstAndLast = 1<<26 | 1<<27
+	whole = w0&firstAndLast == firstAndLast
 	w1 := atomic.LoadUint32((*uint32)(unsafe.Pointer(&cq.Entries[slot+4]))) // length (u16) + req_id (u16)
 	rID := uint16(w1 >> 16)
 	ln := uint16(w1)
@@ -455,5 +467,5 @@ func (cq *IOCQ) PollRxCompletion() (reqID, length uint16, ok bool, err error) {
 	if cq.Head&(cq.Depth-1) == 0 {
 		cq.Phase ^= 1
 	}
-	return rID, ln, true, nil
+	return rID, ln, whole, true, nil
 }

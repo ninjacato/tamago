@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"log"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -28,10 +29,12 @@ type Device struct {
 	ResetTimeout time.Duration
 	AdminCmdTO   time.Duration
 
-	// Admin queue.
-	sq    *adminSQ
-	cq    *adminCQ
-	cmdID uint16
+	// Admin queue. adminMu serializes commands: the queue carries one
+	// command at a time and its completion is polled for.
+	adminMu sync.Mutex
+	sq      *adminSQ
+	cq      *adminCQ
+	cmdID   uint16
 
 	// AENQ ring buffer + our read position. We don't interpret the
 	// event contents (link-change, keep-alive, warnings) — we only
@@ -614,6 +617,9 @@ func (d *Device) AdminCmdExt(cmd []byte) (response []byte, status uint8, extStat
 	if len(cmd) != SQEntrySize {
 		return nil, 0, 0, fmt.Errorf("cmd must be %d bytes, got %d", SQEntrySize, len(cmd))
 	}
+
+	d.adminMu.Lock()
+	defer d.adminMu.Unlock()
 
 	cid := d.cmdID
 	d.cmdID = (d.cmdID + 1) & (AdminQueueDepth - 1)

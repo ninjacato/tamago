@@ -287,47 +287,74 @@ func (d *Device) GetCustomerMetrics() error {
 	return nil
 }
 
-// GetBasicStats issues GET_STATS(type=BASIC, scope=ETH_TRAFFIC,
-// dev=0xffff "mine"). Returns formatted tx/rx counter snapshot.
-// Primarily a diagnostic: if this succeeds after a hung TX, the
-// admin queue itself is still alive — the hang is IO-queue-specific.
-func (d *Device) GetBasicStats() (string, error) {
+// getStats issues GET_STATS and returns the response union (struct
+// ena_admin_acq_get_stats_resp without its common descriptor). Like Linux's
+// ena_get_dev_stats it sets only the type and leaves scope, queue and
+// device id zero.
+func (d *Device) getStats(statsType uint8) ([]byte, error) {
 	cmd := make([]byte, SQEntrySize)
-	cmd[2] = 11 // OpGetStats (ENA_ADMIN_GET_STATS)
-	// type (u8 at offset 16) = 0 (BASIC)
-	// scope (u8 at offset 17) = 1 (ETH_TRAFFIC) — actually this is
-	// wrong; the get_stats_cmd layout has type and scope inside the
-	// feature-specific area, BUT opcode/feat-id conventions differ
-	// from Get/SetFeature. Layout (ena_admin_defs.h):
-	//   byte 0..3:  aq_common_desc
-	//   byte 4..15: inline_data_w1[3] (or control_buffer)
-	//   byte 16:    type
-	//   byte 17:    scope
-	//   byte 18..19: reserved3
-	//   byte 20..21: queue_idx
-	//   byte 22..23: device_id (0xffff = mine)
-	//   byte 24..31: requested_metrics (u64 bitmap)
-	cmd[16] = 0 // BASIC
-	cmd[17] = 1 // ETH_TRAFFIC
-	binary.LittleEndian.PutUint16(cmd[22:24], 0xffff)
+	cmd[2] = 11 // ENA_ADMIN_GET_STATS
+	cmd[16] = statsType
 	resp, status, ext, err := d.AdminCmdExt(cmd)
 	if err != nil {
-		return "", fmt.Errorf("GET_STATS admin err: %w", err)
+		return nil, fmt.Errorf("GET_STATS(type=%d): %w", statsType, err)
 	}
 	if status != AdminStatusSuccess {
-		return "", fmt.Errorf("GET_STATS status=%d (%s) ext=0x%x",
-			status, adminStatusName(status), ext)
+		return nil, fmt.Errorf("GET_STATS(type=%d) status=%d (%s) ext=0x%x",
+			statsType, status, adminStatusName(status), ext)
+	}
+	return resp, nil
+}
+
+// BasicStats holds the device's own traffic counters for this interface
+// (struct ena_admin_basic_stats).
+type BasicStats struct {
+	TxBytes, TxPackets uint64
+	RxBytes, RxPackets uint64
+	RxDrops, TxDrops   uint64
+}
+
+// GetBasicStats issues GET_STATS(type=BASIC). RxDrops
+// counts frames the device discarded because no receive buffer was posted.
+func (d *Device) GetBasicStats() (BasicStats, error) {
+	resp, err := d.getStats(0)
+	if err != nil {
+		return BasicStats{}, err
 	}
 	if len(resp) < 48 {
-		return "", fmt.Errorf("GET_STATS short resp: %d bytes", len(resp))
+		return BasicStats{}, fmt.Errorf("GET_STATS short resp: %d bytes", len(resp))
 	}
-	get := func(off int) uint64 {
-		lo := binary.LittleEndian.Uint32(resp[off : off+4])
-		hi := binary.LittleEndian.Uint32(resp[off+4 : off+8])
-		return uint64(hi)<<32 | uint64(lo)
+	get := func(off int) uint64 { return binary.LittleEndian.Uint64(resp[off:]) }
+	return BasicStats{
+		TxBytes: get(0), TxPackets: get(8),
+		RxBytes: get(16), RxPackets: get(24),
+		RxDrops: get(32), TxDrops: get(40),
+	}, nil
+}
+
+// ENIStats holds the EC2 allowance counters (struct ena_admin_eni_stats):
+// packets queued or dropped because the instance exceeded a network limit
+// of its type. Linux shows them in ethtool -S.
+type ENIStats struct {
+	BwInAllowanceExceeded      uint64
+	BwOutAllowanceExceeded     uint64
+	PpsAllowanceExceeded       uint64
+	ConntrackAllowanceExceeded uint64
+	LinklocalAllowanceExceeded uint64
+}
+
+// GetENIStats issues GET_STATS(type=ENI). Devices without the ENI_STATS
+// capability reject the command.
+func (d *Device) GetENIStats() (ENIStats, error) {
+	resp, err := d.getStats(2)
+	if err != nil {
+		return ENIStats{}, err
 	}
-	return fmt.Sprintf("tx_pkts=%d tx_bytes=%d tx_drops=%d rx_pkts=%d rx_bytes=%d rx_drops=%d",
-		get(8), get(0), get(40), get(24), get(16), get(32)), nil
+	if len(resp) < 40 {
+		return ENIStats{}, fmt.Errorf("GET_STATS short resp: %d bytes", len(resp))
+	}
+	get := func(off int) uint64 { return binary.LittleEndian.Uint64(resp[off:]) }
+	return ENIStats{get(0), get(8), get(16), get(24), get(32)}, nil
 }
 
 // SetMTU issues SET_FEATURE(ENA_ADMIN_MTU=14). The device requires

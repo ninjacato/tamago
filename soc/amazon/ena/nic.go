@@ -53,6 +53,7 @@ type NIC struct {
 	txDrops   atomic.Uint64
 
 	rxPackets   atomic.Uint64
+	rxOversize  atomic.Uint64
 	txPackets   atomic.Uint64
 	txCompleted atomic.Uint64
 
@@ -71,7 +72,8 @@ type rxBuf struct {
 	buf  []byte // host-mapped view, lent to the RX handler for each frame
 }
 
-const txBufferSize = 2048
+// defaultBufSize holds a standard 1514-byte frame.
+const defaultBufSize = 2048
 
 const (
 	// rxBudget bounds the completions handled between stop checks and TX
@@ -107,7 +109,11 @@ type NICConfig struct {
 	TracePackets bool   // record per-packet descriptors, completions and doorbells in RingLog
 	RxDepth      uint16 // must be power of 2
 	TxDepth      uint16 // must be power of 2
-	RxBufSize    uint16 // per-RX-buffer size in bytes (e.g. 2048)
+	// RxBufSize and TxBufSize are the bytes reserved per ring slot, 2048
+	// if zero. A frame must fit in one buffer in either direction, so
+	// both must be at least the MTU plus the 14-byte Ethernet header.
+	RxBufSize uint16
+	TxBufSize uint16
 
 	// IOInterrupts, if set, receives a value after the TX or RX queue
 	// raised an interrupt; notifications may be coalesced. Run then
@@ -130,7 +136,10 @@ func NewNIC(dev *Device, cfg NICConfig) (*NIC, error) {
 		return nil, fmt.Errorf("tx depth must be power of 2, got %d", cfg.TxDepth)
 	}
 	if cfg.RxBufSize == 0 {
-		cfg.RxBufSize = 2048
+		cfg.RxBufSize = defaultBufSize
+	}
+	if cfg.TxBufSize == 0 {
+		cfg.TxBufSize = defaultBufSize
 	}
 
 	n := &NIC{dev: dev, stop: make(chan struct{}), ioInterrupts: cfg.IOInterrupts}
@@ -243,13 +252,11 @@ func NewNIC(dev *Device, cfg NICConfig) (*NIC, error) {
 		cfg.RxDepth, n.rxSQ.Tail)
 	unmaskIntrCQ(n.rxCQ)
 
-	// TX pool: one physically-contiguous 2 KiB scratch buffer per slot.
-	// Tx() copies frame bytes into the next available buffer. Good
-	// enough for small DHCP frames; a real driver would accept caller
-	// buffers directly.
+	// TX pool: one physically-contiguous buffer per slot. QueueTxParts
+	// copies the frame into the next available one.
 	n.txBufs = make([]txBuf, cfg.TxDepth)
 	for i := uint16(0); i < cfg.TxDepth; i++ {
-		addr, buf := dma.Reserve(txBufferSize, 64)
+		addr, buf := dma.Reserve(int(cfg.TxBufSize), 64)
 		if addr == 0 {
 			return nil, fmt.Errorf("dma.Reserve TX buf %d", i)
 		}
@@ -278,6 +285,7 @@ func (n *NIC) Tx(frame []byte) {
 // the frame is dropped and false is returned; further frames are then dropped
 // immediately until the device completes something.
 func (n *NIC) QueueTxParts(prefix []byte, fragments [][]byte) bool {
+	txBufferSize := len(n.txBufs[0].buf)
 	size := len(prefix)
 	if size > txBufferSize {
 		log.Printf("ena.NIC.Tx: frame too big (%d bytes), dropping", size)
@@ -356,7 +364,8 @@ func (n *NIC) flushTxLocked() {
 
 // Counters is a snapshot of the NIC's cumulative packet counts.
 type Counters struct {
-	RxPackets   uint64 // frames taken off the RX completion queue
+	RxPackets   uint64 // buffers taken off the RX completion queue
+	RxOversize  uint64 // of those, parts of packets larger than one buffer, dropped
 	TxPackets   uint64 // frames posted to the TX ring
 	TxCompleted uint64 // TX completions reaped
 	TxDrops     uint64 // frames dropped on a full TX ring
@@ -365,12 +374,19 @@ type Counters struct {
 	IRQWakes      uint64 // parks ended by an interrupt notification
 	WatchdogWakes uint64 // parks ended by the watchdog timer
 	WatchdogWork  uint64 // watchdog wakes that found completions waiting
+
+	// Register writes.
+	TxDoorbells uint64
+	RxDoorbells uint64
+	TxUnmasks   uint64
+	RxUnmasks   uint64
 }
 
 // Counters returns the NIC's cumulative packet counts.
 func (n *NIC) Counters() Counters {
 	return Counters{
 		RxPackets:   n.rxPackets.Load(),
+		RxOversize:  n.rxOversize.Load(),
 		TxPackets:   n.txPackets.Load(),
 		TxCompleted: n.txCompleted.Load(),
 		TxDrops:     n.txDrops.Load(),
@@ -378,6 +394,11 @@ func (n *NIC) Counters() Counters {
 		IRQWakes:      n.irqWakes.Load(),
 		WatchdogWakes: n.watchdogWakes.Load(),
 		WatchdogWork:  n.watchdogWork.Load(),
+
+		TxDoorbells: n.txSQ.Doorbells.Load(),
+		RxDoorbells: n.rxSQ.Doorbells.Load(),
+		TxUnmasks:   n.txCQ.Unmasks.Load(),
+		RxUnmasks:   n.rxCQ.Unmasks.Load(),
 	}
 }
 
@@ -505,7 +526,7 @@ func (n *NIC) Run() error {
 		handler := n.rxHandler.Load()
 		work := 0
 		for work < rxBudget {
-			reqID, length, ok, err := n.rxCQ.PollRxCompletion()
+			reqID, length, whole, ok, err := n.rxCQ.PollRxCompletion()
 			if err != nil {
 				return fmt.Errorf("RX cqe: %w", err)
 			}
@@ -523,7 +544,12 @@ func (n *NIC) Run() error {
 				log.Printf("ena.NIC: RX length %d > buf %d; truncating", length, bufLen)
 				length = bufLen
 			}
-			if handler != nil {
+			if !whole {
+				// A packet larger than one buffer. Every part
+				// arrives with a flag missing, so dropping each
+				// one drops the packet.
+				n.rxOversize.Add(1)
+			} else if handler != nil {
 				(*handler)(buf.buf[:length:length])
 			}
 
