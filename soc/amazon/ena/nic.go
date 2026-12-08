@@ -57,7 +57,8 @@ type NIC struct {
 	txPackets   atomic.Uint64
 	txCompleted atomic.Uint64
 
-	rxHandler atomic.Pointer[func([]byte)]
+	rxHandler     atomic.Pointer[func([]byte)]
+	rxPollHandler atomic.Pointer[func() bool]
 
 	ioInterrupts  <-chan struct{}
 	irqWakes      atomic.Uint64
@@ -122,6 +123,14 @@ type NICConfig struct {
 	// the scheduler may be entered (never from the interrupt handler).
 	// Nil selects continuous polling.
 	IOInterrupts <-chan struct{}
+
+	// RxIntrDelay and TxIntrDelay, in microseconds, ask the device to
+	// hold back a queue's interrupt for that long after Run unmasks it,
+	// so that a wakeup finds more than one completion. They only matter
+	// with IOInterrupts. Zero leaves the device's setting alone; a
+	// device without interrupt moderation ignores both.
+	RxIntrDelay uint16
+	TxIntrDelay uint16
 }
 
 // NewNIC creates a NIC on the given Device. The device must already
@@ -250,6 +259,17 @@ func NewNIC(dev *Device, cfg NICConfig) (*NIC, error) {
 	n.rxSQ.RingDoorbell()
 	log.Printf("ena.NIC: RX SQ primed with %d descriptors; doorbell=%d",
 		cfg.RxDepth, n.rxSQ.Tail)
+	if cfg.RxIntrDelay != 0 || cfg.TxIntrDelay != 0 {
+		unit, err := dev.InterruptDelayResolution()
+		if err != nil || unit == 0 {
+			log.Printf("ena.NIC: no interrupt moderation (resolution %d, err %v)", unit, err)
+		} else {
+			n.rxCQ.unmaskDelay = min(uint32(cfg.RxIntrDelay/unit), intrDelayMask)
+			n.txCQ.unmaskDelay = min(uint32(cfg.TxIntrDelay/unit), intrDelayMask) << intrTxDelayShift
+			log.Printf("ena.NIC: interrupt delay rx=%dus tx=%dus (unit %dus)",
+				cfg.RxIntrDelay, cfg.TxIntrDelay, unit)
+		}
+	}
 	unmaskIntrCQ(n.rxCQ)
 
 	// TX pool: one physically-contiguous buffer per slot. QueueTxParts
@@ -413,11 +433,11 @@ func (n *NIC) txCompletionPending() bool {
 // reclaimTx polls the TX CQ and marks completed slots free. The caller holds
 // txMu. It returns the number of completions reaped.
 //
-// After reaping at least one completion it writes the TX CQ's
-// interrupt-unmask register. Early bring-up found the device stopped
-// servicing TX without that write, even in polling mode. A call that reaps
-// nothing leaves the CQ as the previous unmask left it, so it writes nothing;
-// Run adds a slow periodic unmask while idle in case one is ever missed.
+// In polling mode it writes the TX CQ's interrupt-unmask register after
+// reaping at least one completion. Early bring-up found the device stopped
+// servicing TX without that write. With interrupts the write is left to Run,
+// which unmasks both queues before it parks: an interrupt while the loop is
+// awake only costs time.
 func (n *NIC) reclaimTx() int {
 	mask := n.txSQ.Depth - 1
 	reaped := 0
@@ -434,7 +454,9 @@ func (n *NIC) reclaimTx() int {
 	}
 	if reaped > 0 {
 		n.txCompleted.Add(uint64(reaped))
-		unmaskIntrCQ(n.txCQ)
+		if n.ioInterrupts == nil {
+			unmaskIntrCQ(n.txCQ)
+		}
 	}
 	return reaped
 }
@@ -464,6 +486,19 @@ func (n *NIC) SetBorrowedRxHandler(f func(frame []byte)) {
 	n.rxHandler.Store(&f)
 }
 
+// SetRxPollHandler installs f, which Run calls after every pass over the
+// receive queue, whether or not the pass delivered frames. A handler that
+// collects frames from the receive callback uses it to pass them on. While f
+// returns true, meaning it still holds frames, Run keeps polling and does not
+// park. Pass nil to remove it.
+func (n *NIC) SetRxPollHandler(f func() (holding bool)) {
+	if f == nil {
+		n.rxPollHandler.Store(nil)
+		return
+	}
+	n.rxPollHandler.Store(&f)
+}
+
 // Stop asks Run to return. It does not destroy ENA queues; it only
 // stops the polling goroutine so callers can safely perform slow
 // firmware-backed operations such as serial logging.
@@ -479,9 +514,9 @@ func (n *NIC) Stop() {
 //
 // RX completions are handled in batches of up to rxBudget. Buffers are
 // reposted as they are consumed, but the RX doorbell is only written once
-// depth/rxRefillDivider buffers are owed or the CQ is empty, and the RX
-// interrupt-unmask register is written once per drained burst rather than per
-// packet.
+// depth/rxRefillDivider buffers are owed or the CQ is empty. In polling mode
+// the RX interrupt-unmask register is written once per drained burst; with
+// IOInterrupts it is only written before parking.
 //
 // Without NICConfig.IOInterrupts, Run never blocks: between polls it yields
 // with runtime.Gosched. Its P is then never idle and never steals work from
@@ -561,6 +596,11 @@ func (n *NIC) Run() error {
 			}
 		}
 
+		holding := false
+		if poll := n.rxPollHandler.Load(); poll != nil {
+			holding = (*poll)()
+		}
+
 		// Keep the TX ring from filling under send-heavy workloads.
 		n.txMu.Lock()
 		reaped := n.reclaimTx()
@@ -581,8 +621,17 @@ func (n *NIC) Run() error {
 			owed = 0
 		}
 		if work > 0 {
-			unmaskIntrCQ(n.rxCQ)
+			if watchdog == nil {
+				unmaskIntrCQ(n.rxCQ)
+			}
 			idlePolls = 0
+			continue
+		}
+		if holding {
+			// The poll handler is waiting for more frames to
+			// arrive; stay awake for it.
+			idlePolls = 0
+			runtime.Gosched()
 			continue
 		}
 
@@ -590,7 +639,7 @@ func (n *NIC) Run() error {
 		if watchdog == nil || idlePolls < parkAfterPolls {
 			if reaped > 0 {
 				idlePolls = 0
-			} else if idlePolls%idleRearmPolls == 0 {
+			} else if watchdog == nil && idlePolls%idleRearmPolls == 0 {
 				unmaskIntrCQ(n.rxCQ)
 				unmaskIntrCQ(n.txCQ)
 			}

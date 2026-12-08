@@ -197,22 +197,26 @@ func (d *Device) ConfigureLLQ() error {
 	return nil
 }
 
-// QueryInterruptModeration issues GET_FEATURE(INTERRUPT_MODERATION=20).
-// We don't interpret the response; the device may initialize
-// internal state as a side effect of receiving this query.
-func (d *Device) QueryInterruptModeration() error {
+// InterruptDelayResolution issues GET_FEATURE(INTERRUPT_MODERATION=20) and
+// returns the unit, in microseconds, of the delay fields in the
+// interrupt-unmask register. A device without interrupt moderation
+// returns an error.
+func (d *Device) InterruptDelayResolution() (uint16, error) {
 	cmd := make([]byte, SQEntrySize)
 	cmd[2] = OpGetFeature
 	cmd[17] = 20 // FeatInterruptMod
-	_, status, ext, err := d.AdminCmdExt(cmd)
+	resp, status, err := d.AdminCmd(cmd)
 	if err != nil {
-		return fmt.Errorf("GetFeature(INTERRUPT_MODERATION): %w", err)
+		return 0, fmt.Errorf("GetFeature(INTERRUPT_MODERATION): %w", err)
 	}
 	if status != AdminStatusSuccess {
-		return fmt.Errorf("GetFeature(INTERRUPT_MODERATION) status=%d (%s) ext=0x%x",
-			status, adminStatusName(status), ext)
+		return 0, fmt.Errorf("GetFeature(INTERRUPT_MODERATION) status=%d (%s)",
+			status, adminStatusName(status))
 	}
-	return nil
+	if len(resp) < 2 {
+		return 0, fmt.Errorf("GetFeature(INTERRUPT_MODERATION): response too short: %d", len(resp))
+	}
+	return binary.LittleEndian.Uint16(resp[0:2]), nil
 }
 
 // ConfigureRSSHashFunction issues GET_FEATURE then SET_FEATURE for

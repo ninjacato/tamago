@@ -25,6 +25,11 @@ type IOCQ struct {
 	// Unmasks counts writes of the interrupt-unmask register.
 	Unmasks atomic.Uint64
 
+	// unmaskDelay holds the moderation delay fields written with every
+	// unmask, already in the device's units and bit positions. Zero
+	// leaves the device's moderation settings alone.
+	unmaskDelay uint32
+
 	// Set by CreateIOCQ on success:
 	Idx       uint16  // device-assigned CQ index
 	UnmaskReg uintptr // absolute address of interrupt-unmask reg
@@ -315,24 +320,30 @@ func (cq *IOCQ) SetNUMA(node uint8) {
 	write32(cq.NUMAReg, val)
 }
 
-// unmaskIntrCQ writes the CQ's interrupt-unmask register with
-// "unmask, no rx/tx delay." Even in polling mode, some ENA firmwares
-// require this after every batch or they stop producing RX
-// completions. Writing 0x40000000 = bit 30 (UNMASK) with
-// both delay fields zero means "deliver all future completions
-// immediately; do not coalesce."
+// Fields of the interrupt-unmask register (ena_eth_io_intr_reg).
+const (
+	intrDelayMask          = 0x7fff // 15 bits per direction
+	intrTxDelayShift       = 15
+	intrUnmask             = 1 << 30
+	intrNoModerationUpdate = 1 << 31
+)
+
+// unmaskIntrCQ writes the CQ's interrupt-unmask register. The device masks
+// a queue's interrupt when it fires, so it stays quiet until this write.
+//
+// With a moderation delay set, the write carries it and the device holds
+// the next interrupt back by that long. Otherwise the write tells the
+// device to leave its moderation settings alone, since zero delay fields
+// would otherwise be taken as a new setting.
 func unmaskIntrCQ(cq *IOCQ) {
 	if cq.UnmaskReg == 0 {
 		return
 	}
-	// bit 30 = INTR_UNMASK (unmask future interrupts on this CQ)
-	// bit 31 = NO_MODERATION_UPDATE (don't change rx/tx delay
-	// settings — we didn't set any and don't want our zero-fill to
-	// be interpreted as "set delay to 0 = maximum coalescing").
-	// Bits 30 + 31 together mean "unmask, don't update moderation
-	// settings" — the right combination for a polling path.
-	const intrUnmask = uint32(1<<30 | 1<<31)
-	write32(cq.UnmaskReg, intrUnmask)
+	val := uint32(intrUnmask | intrNoModerationUpdate)
+	if cq.unmaskDelay != 0 {
+		val = intrUnmask | cq.unmaskDelay
+	}
+	write32(cq.UnmaskReg, val)
 	cq.Unmasks.Add(1)
 }
 
