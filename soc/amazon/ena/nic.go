@@ -8,6 +8,8 @@ import (
 	"log"
 	"runtime"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/usbarmory/tamago/dma"
 )
@@ -25,8 +27,7 @@ const MSIXVectorBase uint8 = 32
 // It owns a pool of RX buffers that are continuously reposted as
 // completions drain, and a blocking Run loop that polls both CQs.
 //
-// Currently polling-only (no MSI-X). Single-queue. Good enough to
-// drive the existing minimal DHCP client and hand up to a gVisor NIC.
+// Currently polling-only (no MSI-X). Single-queue.
 type NIC struct {
 	dev  *Device
 	rxCQ *IOCQ
@@ -40,25 +41,46 @@ type NIC struct {
 	// we consume a completion we rearm the same slot.
 	rxBufs []rxBuf
 
-	// txBufs is a pool of TX buffers keyed by reqID. The next entry
-	// to use is tracked by txNext; completions move txTail forward.
-	// We size the pool the same as sq depth so enqueues don't block
-	// until we've filled the queue.
-	txMu   sync.Mutex // serializes TX submissions and completion reclamation
-	txBufs []txBuf
-	txNext uint16
-	txTail uint16 // outstanding head: bufs below this are reclaimed
+	// txBufs is a pool of TX buffers keyed by reqID, which is the slot
+	// index. The next entry to use is tracked by txNext and each
+	// completion frees its own slot. The pool is sized the same as the
+	// SQ depth so enqueues don't wait until the ring is full.
+	txMu      sync.Mutex // serializes TX submissions and completion reclamation
+	txBufs    []txBuf
+	txNext    uint16
+	txPending bool // descriptors posted since the last doorbell, protected by txMu
+	txStalled bool // the last send timed out on a full ring, protected by txMu
+	txDrops   atomic.Uint64
 
-	mu        sync.Mutex
-	rxHandler func([]byte)
+	rxPackets   atomic.Uint64
+	txPackets   atomic.Uint64
+	txCompleted atomic.Uint64
+
+	rxHandler atomic.Pointer[func([]byte)]
 	stop      chan struct{}
 	stopOnce  sync.Once
 }
 
 type rxBuf struct {
 	phys uint64
-	buf  []byte // host-mapped view; unused today (we pass raw to handler)
+	buf  []byte // host-mapped view, lent to the RX handler for each frame
 }
+
+const txBufferSize = 2048
+
+const (
+	// rxBudget bounds the completions handled between stop checks and TX
+	// reclamation, like a NAPI poll budget.
+	rxBudget = 64
+	// rxRefillDivider batches RX doorbells: buffers go back to the device
+	// once depth/rxRefillDivider are owed, or when the CQ runs dry.
+	rxRefillDivider = 8
+	// idleRearmPolls is how many consecutive empty polls pass between
+	// precautionary interrupt-unmask writes while the NIC is idle.
+	idleRearmPolls = 64
+	// txFullTimeout bounds the wait for a free slot on a full TX ring.
+	txFullTimeout = 100 * time.Millisecond
+)
 
 type txBuf struct {
 	phys uint64
@@ -205,7 +227,7 @@ func NewNIC(dev *Device, cfg NICConfig) (*NIC, error) {
 	// buffers directly.
 	n.txBufs = make([]txBuf, cfg.TxDepth)
 	for i := uint16(0); i < cfg.TxDepth; i++ {
-		addr, buf := dma.Reserve(2048, 64)
+		addr, buf := dma.Reserve(txBufferSize, 64)
 		if addr == 0 {
 			return nil, fmt.Errorf("dma.Reserve TX buf %d", i)
 		}
@@ -215,47 +237,130 @@ func NewNIC(dev *Device, cfg NICConfig) (*NIC, error) {
 	return n, nil
 }
 
-// Tx copies frame into the next TX slot and posts a descriptor.
-// Blocks (briefly) reclaiming TX completions if the ring is full.
+// Tx copies frame into the next TX slot, posts a descriptor and rings the
+// doorbell. See QueueTxParts for the behavior on a full ring.
 func (n *NIC) Tx(frame []byte) {
-	if len(frame) > 2048 {
-		log.Printf("ena.NIC.Tx: frame too big (%d bytes), dropping", len(frame))
-		return
+	if n.QueueTxParts(frame, nil) {
+		n.FlushTx()
+	}
+}
+
+// QueueTxParts copies the prefix and fragments in order into a single DMA
+// slot and posts it to the TX ring without ringing the doorbell: the device
+// is only told about it by the next FlushTx (or Tx). Callers sending several
+// frames in a row queue them all and flush once. The caller owns the input
+// slices and may reuse them once QueueTxParts returns.
+//
+// On a full ring it rings the doorbell for anything pending and waits, without
+// holding the TX lock, for a completion to free a slot. After txFullTimeout
+// the frame is dropped and false is returned; further frames are then dropped
+// immediately until the device completes something.
+func (n *NIC) QueueTxParts(prefix []byte, fragments [][]byte) bool {
+	size := len(prefix)
+	if size > txBufferSize {
+		log.Printf("ena.NIC.Tx: frame too big (%d bytes), dropping", size)
+		return false
 	}
 
-	n.txMu.Lock()
-	defer n.txMu.Unlock()
+	for _, fragment := range fragments {
+		if len(fragment) > txBufferSize-size {
+			log.Printf("ena.NIC.Tx: frame exceeds %d bytes, dropping", txBufferSize)
+			return false
+		}
+		size += len(fragment)
+	}
 
+	mask := n.txSQ.Depth - 1
+
+	n.txMu.Lock()
 	// Reap finished TX completions before picking a slot — otherwise
 	// we could think the ring is full when in fact the device already
 	// acked half of it. This also lets Tx be called from a goroutine
 	// that isn't the Run loop.
 	n.reclaimTx()
 
-	depth := n.txSQ.Depth
-	// If the next slot is still in use, wait until it isn't. We only
-	// expect this to spin under sustained load; for DHCP it's rare.
-	for n.txBufs[n.txNext&(depth-1)].used {
-		n.reclaimTx()
+	if n.txBufs[n.txNext&mask].used {
+		// The device must see what we already posted before it can
+		// complete anything.
+		n.flushTxLocked()
+		var deadline time.Time
+		for n.txBufs[n.txNext&mask].used {
+			if n.txStalled || (!deadline.IsZero() && !time.Now().Before(deadline)) {
+				n.txStalled = true
+				n.txMu.Unlock()
+				n.txDrops.Add(1)
+				return false
+			}
+			if deadline.IsZero() {
+				deadline = time.Now().Add(txFullTimeout)
+			}
+			// Let Run and other senders take the lock while we wait.
+			n.txMu.Unlock()
+			runtime.Gosched()
+			n.txMu.Lock()
+			n.reclaimTx()
+		}
 	}
+	n.txStalled = false
 
-	slot := n.txNext & (depth - 1)
+	slot := n.txNext & mask
 	buf := &n.txBufs[slot]
-	copy(buf.buf, frame)
+	offset := copy(buf.buf, prefix)
+	for _, fragment := range fragments {
+		offset += copy(buf.buf[offset:], fragment)
+	}
 	buf.used = true
-	n.txSQ.PostTxDesc(buf.phys, uint16(len(frame)), n.txNext)
-	n.txSQ.RingDoorbell()
+	n.txSQ.PostTxDesc(buf.phys, uint16(size), slot)
 	n.txNext++
+	n.txPending = true
+	n.txPackets.Add(1)
+	n.txMu.Unlock()
+	return true
 }
 
-// reclaimTx polls the TX CQ and marks completed slots free. The caller holds txMu.
-// After reaping at least one completion, writes to the TX CQ's
-// interrupt-unmask register. This is NOT OPTIONAL even in polling
-// mode: the device gates subsequent TX servicing on this unmask
-// write. Without it, the device services exactly one TX descriptor
-// then stops and ultimately latches DEV_STS.FATAL.
-func (n *NIC) reclaimTx() {
-	depth := n.txSQ.Depth
+// FlushTx rings the TX doorbell if frames were queued since the last one.
+func (n *NIC) FlushTx() {
+	n.txMu.Lock()
+	n.flushTxLocked()
+	n.txMu.Unlock()
+}
+
+func (n *NIC) flushTxLocked() {
+	if n.txPending {
+		n.txSQ.RingDoorbell()
+		n.txPending = false
+	}
+}
+
+// Counters is a snapshot of the NIC's cumulative packet counts.
+type Counters struct {
+	RxPackets   uint64 // frames taken off the RX completion queue
+	TxPackets   uint64 // frames posted to the TX ring
+	TxCompleted uint64 // TX completions reaped
+	TxDrops     uint64 // frames dropped on a full TX ring
+}
+
+// Counters returns the NIC's cumulative packet counts.
+func (n *NIC) Counters() Counters {
+	return Counters{
+		RxPackets:   n.rxPackets.Load(),
+		TxPackets:   n.txPackets.Load(),
+		TxCompleted: n.txCompleted.Load(),
+		TxDrops:     n.txDrops.Load(),
+	}
+}
+
+// reclaimTx polls the TX CQ and marks completed slots free. The caller holds
+// txMu. It returns the number of completions reaped.
+//
+// After reaping at least one completion it writes the TX CQ's
+// interrupt-unmask register. Early bring-up found the device stopped
+// servicing TX without that write, even in polling mode. A call that reaps
+// nothing leaves the CQ as the previous unmask left it, so it writes nothing;
+// Run adds a slow periodic unmask while idle in case one is ever missed.
+func (n *NIC) reclaimTx() int {
+	mask := n.txSQ.Depth - 1
+	reaped := 0
 	for {
 		reqID, status, ok := n.txCQ.PollTxCompletion()
 		if !ok {
@@ -264,22 +369,39 @@ func (n *NIC) reclaimTx() {
 		if n.txSQ.TracePackets || status != 0 {
 			RingLog.Logf("ena.TX cdesc reaped: reqID=%d status=0x%x", reqID, status)
 		}
-		n.txBufs[reqID&(depth-1)].used = false
-		n.txTail = reqID + 1
+		n.txBufs[reqID&mask].used = false
+		reaped++
 	}
-	// Always unmask: even if we saw nothing, the device may have
-	// decided not to post a CQE because it's waiting for our prior
-	// unmask. Writing the unmask register can't hurt.
-	unmaskIntrCQ(n.txCQ)
+	if reaped > 0 {
+		n.txCompleted.Add(uint64(reaped))
+		unmaskIntrCQ(n.txCQ)
+	}
+	return reaped
 }
 
-// SetRxHandler installs a callback invoked for each frame received.
-// Safe to set to nil to disable. The handler is called synchronously
-// from Run.
+// SetRxHandler installs a synchronous receive callback. Each frame belongs to
+// the callback and can be retained after it returns. Pass nil to disable it.
 func (n *NIC) SetRxHandler(f func(frame []byte)) {
-	n.mu.Lock()
-	n.rxHandler = f
-	n.mu.Unlock()
+	if f == nil {
+		n.SetBorrowedRxHandler(nil)
+		return
+	}
+	n.SetBorrowedRxHandler(func(frame []byte) {
+		owned := make([]byte, len(frame))
+		copy(owned, frame)
+		f(owned)
+	})
+}
+
+// SetBorrowedRxHandler replaces the receive callback. Run lends the handler a
+// read-only DMA frame until the callback returns, then reposts the buffer to
+// ENA. The handler must copy any bytes it needs to retain. Pass nil to disable.
+func (n *NIC) SetBorrowedRxHandler(f func(frame []byte)) {
+	if f == nil {
+		n.rxHandler.Store(nil)
+		return
+	}
+	n.rxHandler.Store(&f)
 }
 
 // Stop asks Run to return. It does not destroy ENA queues; it only
@@ -294,51 +416,92 @@ func (n *NIC) Stop() {
 // Run is a blocking poll loop that drains RX completions (and
 // opportunistically TX completions) until Stop is called. Returns
 // only on unrecoverable error.
+//
+// RX completions are handled in batches of up to rxBudget. Buffers are
+// reposted as they are consumed, but the RX doorbell is only written once
+// depth/rxRefillDivider buffers are owed or the CQ is empty, and the RX
+// interrupt-unmask register is written once per drained burst rather than per
+// packet.
+//
+// Run never blocks: between polls it yields with runtime.Gosched. Its P is
+// therefore never idle and never steals work from other Ps, so every other
+// goroutine in the program must yield rather than busy-wait.
 func (n *NIC) Run() error {
+	refillThreshold := n.rxSQ.Depth / rxRefillDivider
+	if refillThreshold == 0 {
+		refillThreshold = 1
+	}
+	bufLen := uint16(len(n.rxBufs[0].buf))
+	var owed uint16 // reposted descriptors the device hasn't been told about
+	var idlePolls int
+
 	for {
 		select {
 		case <-n.stop:
 			return nil
 		default:
 		}
-		reqID, length, ok, err := n.rxCQ.PollRxCompletion()
-		if err != nil {
-			return fmt.Errorf("RX cqe: %w", err)
+
+		handler := n.rxHandler.Load()
+		work := 0
+		for work < rxBudget {
+			reqID, length, ok, err := n.rxCQ.PollRxCompletion()
+			if err != nil {
+				return fmt.Errorf("RX cqe: %w", err)
+			}
+			if !ok {
+				break
+			}
+			if int(reqID) >= len(n.rxBufs) {
+				return fmt.Errorf("RX completion has invalid request ID %d", reqID)
+			}
+			work++
+			n.rxPackets.Add(1)
+
+			buf := &n.rxBufs[reqID]
+			if length > bufLen {
+				log.Printf("ena.NIC: RX length %d > buf %d; truncating", length, bufLen)
+				length = bufLen
+			}
+			if handler != nil {
+				(*handler)(buf.buf[:length:length])
+			}
+
+			n.rxSQ.PostRxDesc(buf.phys, bufLen, reqID)
+			owed++
+			if owed >= refillThreshold {
+				n.rxSQ.RingDoorbell()
+				owed = 0
+			}
 		}
-		if !ok {
-			// Nothing on RX right now. Also drain TX to keep the
-			// ring from filling under send-only workloads.
-			n.txMu.Lock()
-			n.reclaimTx()
-			n.txMu.Unlock()
-			// Yield so the runtime can schedule other goroutines.
-			// Without this, a tight poll loop starves the DHCP
-			// client's retry timer.
-			runtime.Gosched()
+
+		// Keep the TX ring from filling under send-heavy workloads.
+		n.txMu.Lock()
+		n.reclaimTx()
+		n.txMu.Unlock()
+
+		if work == rxBudget {
+			// The CQ may hold more; go straight back to it.
+			idlePolls = 0
 			continue
 		}
 
-		if length > uint16(len(n.rxBufs[reqID].buf)) {
-			log.Printf("ena.NIC: RX length %d > buf %d; truncating",
-				length, len(n.rxBufs[reqID].buf))
-			length = uint16(len(n.rxBufs[reqID].buf))
+		// The RX CQ is empty: hand back every buffer we still owe.
+		if owed > 0 {
+			n.rxSQ.RingDoorbell()
+			owed = 0
 		}
-		frame := n.rxBufs[reqID].buf[:length]
-
-		n.mu.Lock()
-		h := n.rxHandler
-		n.mu.Unlock()
-		if h != nil {
-			// Copy before handing up: we're about to re-arm this
-			// buffer and the device may start writing into it the
-			// moment we ring the doorbell.
-			cp := make([]byte, length)
-			copy(cp, frame)
-			h(cp)
+		if work > 0 {
+			unmaskIntrCQ(n.rxCQ)
+			idlePolls = 0
+			continue
 		}
 
-		n.rxSQ.PostRxDesc(n.rxBufs[reqID].phys, uint16(len(n.rxBufs[reqID].buf)), reqID)
-		n.rxSQ.RingDoorbell()
-		unmaskIntrCQ(n.rxCQ)
+		idlePolls++
+		if idlePolls%idleRearmPolls == 0 {
+			unmaskIntrCQ(n.rxCQ)
+			unmaskIntrCQ(n.txCQ)
+		}
+		runtime.Gosched()
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"log"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/usbarmory/tamago/dma"
@@ -325,23 +326,16 @@ func unmaskIntrCQ(cq *IOCQ) {
 	// Bits 30 + 31 together mean "unmask, don't update moderation
 	// settings" — the right combination for a polling path.
 	const intrUnmask = uint32(1<<30 | 1<<31)
-	wmb()
 	write32(cq.UnmaskReg, intrUnmask)
 }
 
-// RingDoorbell writes sq.Tail to the doorbell MMIO after a CLFLUSH+
-// MFENCE across the just-written descriptor, ensuring preceding
-// descriptor stores into DRAM are globally visible (and thus readable
-// by the ENA DMA engine) before the device sees the doorbell bump.
+// RingDoorbell writes sq.Tail to the doorbell MMIO register.
 //
-// On x86 with cache-coherent DMA, a store-fence (wmb) before the
-// doorbell write is sufficient to ensure descriptor visibility.
+// No fence is needed first. x86 commits a CPU's stores in program order and
+// DMA is cache-coherent, so the descriptor stores that precede this call are
+// visible to the device before the doorbell write is. Linux's ena driver
+// likewise uses a bare writel here.
 func (sq *IOSQ) RingDoorbell() {
-	// On x86, DMA is cache-coherent: the device snoops the CPU
-	// cache on DMA reads. No CLFLUSH needed. A simple SFENCE
-	// (wmb) ensures all prior stores are ordered before the
-	// doorbell.
-	wmb()
 	write32(sq.DoorbellAddr, uint32(sq.Tail))
 	if sq.TracePackets {
 		RingLog.Logf("ena.ring SQ doorbell: addr=0x%x tail=%d n=%d",
@@ -399,14 +393,11 @@ func (sq *IOSQ) PostTxDesc(bufPhys uint64, bufLen uint16, reqID uint16) {
 func (cq *IOCQ) PollTxCompletion() (reqID uint16, status uint8, ok bool) {
 	entrySize := cq.EntryWord * 4
 	slot := int(cq.Head&(cq.Depth-1)) * entrySize
-	// Force the 8-byte CQE load through asm so the Go compiler can't
-	// cache the phase byte across repeated polls. Without this, the
-	// only CQE we ever see is the one present when PollTxCompletion
-	// was first JIT-compiled — subsequent device writes are invisible
-	// even though DMA coherence should make them visible.
-	slotAddr := uintptr(unsafe.Pointer(&cq.Entries[slot]))
-	w0 := read32(slotAddr)   // req_id (u16) + status (u8) + flags (u8)
-	_ = read32(slotAddr + 4) // sub_qid + sq_head_idx (unused, but force)
+	// The device writes this memory behind the compiler's back, so load
+	// it atomically: that is a real load on every poll, and unlike an
+	// asm helper it is inlined into the caller's loop.
+	// w0 = req_id (u16) + status (u8) + flags (u8).
+	w0 := atomic.LoadUint32((*uint32)(unsafe.Pointer(&cq.Entries[slot])))
 	rID := uint16(w0)
 	st := uint8(w0 >> 16)
 	phase := uint8(w0>>24) & 0x01
@@ -441,16 +432,17 @@ func (cq *IOCQ) PollTxCompletion() (reqID uint16, status uint8, ok bool) {
 func (cq *IOCQ) PollRxCompletion() (reqID, length uint16, ok bool, err error) {
 	entrySize := cq.EntryWord * 4
 	slot := int(cq.Head&(cq.Depth-1)) * entrySize
-	// Forced asm reads — same rationale as PollTxCompletion.
-	slotAddr := uintptr(unsafe.Pointer(&cq.Entries[slot]))
-	w0 := read32(slotAddr)     // status word (phase at bit 24)
-	w1 := read32(slotAddr + 4) // length (u16) + req_id (u16)
+	// Atomic loads, same rationale as PollTxCompletion. As in Linux's
+	// ena_com, the rest of the descriptor is read only after the phase
+	// bit has been seen to match.
+	w0 := atomic.LoadUint32((*uint32)(unsafe.Pointer(&cq.Entries[slot]))) // status word (phase at bit 24)
 	phase := uint8(w0>>24) & 0x01
-	rID := uint16(w1 >> 16)
-	ln := uint16(w1)
 	if phase != cq.Phase {
 		return 0, 0, false, nil
 	}
+	w1 := atomic.LoadUint32((*uint32)(unsafe.Pointer(&cq.Entries[slot+4]))) // length (u16) + req_id (u16)
+	rID := uint16(w1 >> 16)
+	ln := uint16(w1)
 	cq.Head++
 	if cq.Head&(cq.Depth-1) == 0 {
 		cq.Phase ^= 1
