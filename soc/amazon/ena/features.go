@@ -149,6 +149,13 @@ func (d *Device) SetAENQConfig(enabledGroups uint32) error {
 		return fmt.Errorf("SET_FEATURE(AENQ_CONFIG) status=%d (%s) ext=0x%x",
 			status, adminStatusName(status), ext)
 	}
+	// Writing the head doorbell with every slot free starts the queue.
+	// Linux does this after the groups are configured
+	// (ena_com_admin_aenq_enable); written before, during admin setup,
+	// the device never produced an event.
+	if d.aenqEntries != nil && d.aenqHead == AENQDepth {
+		d.Write32(RegAENQHeadDB, AENQDepth)
+	}
 	return nil
 }
 

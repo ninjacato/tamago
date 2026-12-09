@@ -36,96 +36,19 @@ type Device struct {
 	cq      *adminCQ
 	cmdID   uint16
 
-	// AENQ ring buffer + our read position. We don't interpret the
-	// event contents (link-change, keep-alive, warnings) — we only
-	// scan entries whose phase bit differs from our expected phase
-	// and advance the device's AENQ head doorbell so the ring
-	// doesn't fill up. Failing to drain AENQ wedges IO RX after
-	// the first completion.
+	// Asynchronous event queue: the ring the device writes events to,
+	// and our read position. See aenq.go.
 	aenqAddr    uint
 	aenqEntries []byte
 	aenqHead    uint32 // absolute; starts at q_depth
 	aenqPhase   uint8  // 1 for first pass
+	events      eventState
 
 	// Readless MMIO: when non-nil, Read32 uses the indirect DMA
 	// response path. See ReadlessInit / readlessRead.
 	readlessResp     []byte // 8-byte struct: u16 req_id, u16 reg_off, u32 reg_val
 	readlessRespPhys uint64
 	readlessSeq      uint16
-}
-
-// DrainAENQ consumes all pending async-event-queue entries and writes
-// the new head value to AENQ_HEAD_DB so the device can keep producing.
-// Safe to call from any goroutine. Idempotent — does nothing if no
-// new entries.
-func (d *Device) DrainAENQ() {
-	if d.aenqEntries == nil {
-		return
-	}
-	const entrySize = AENQEntrySize
-	depth := uint32(AENQDepth)
-	processed := uint32(0)
-	head := d.aenqHead
-	phase := d.aenqPhase
-	for {
-		slot := (head & (depth - 1)) * entrySize
-		// aenq_common_desc layout (16 B):
-		//   0 u16 group
-		//   2 u16 syndrome
-		//   4 u8  flags (bit 0 = phase)
-		//   5-7 reserved
-		//   8-15 timestamp
-		//
-		// Force the 4-byte header load through asm so the Go
-		// compiler can't cache the flags byte across iterations.
-		slotAddr := uintptr(unsafe.Pointer(&d.aenqEntries[slot]))
-		header := read32(slotAddr)
-		flags := uint8(header >> 32 & 0xff)
-		_ = flags
-		// header = [group_lo, group_hi, syndrome_lo, syndrome_hi].
-		// flags is at slot+4, a different word — separate read.
-		hdr2 := read32(slotAddr + 4)
-		flags = uint8(hdr2)
-		if (flags & 0x01) != phase {
-			break
-		}
-		group := uint16(header & 0xffff)
-		syndrome := uint16(header >> 16)
-		groupName := "?"
-		switch group {
-		case 0:
-			groupName = "LINK_CHANGE"
-		case 1:
-			groupName = "FATAL_ERROR"
-		case 2:
-			groupName = "WARNING"
-		case 3:
-			groupName = "NOTIFICATION"
-		case 4:
-			groupName = "KEEP_ALIVE"
-		case 5:
-			groupName = "REFRESH_CAPABILITIES"
-		case 6:
-			groupName = "CONF_NOTIFICATIONS"
-		case 7:
-			groupName = "DEVICE_REQUEST_RESET"
-		}
-		RingLog.Logf("ena: AENQ group=%d(%s) syndrome=%d flags=0x%x",
-			group, groupName, syndrome, flags)
-		head++
-		processed++
-		if head&(depth-1) == 0 {
-			phase ^= 1
-		}
-	}
-	if processed == 0 {
-		return
-	}
-	d.aenqHead = head
-	d.aenqPhase = phase
-	d.Write32(RegAENQHeadDB, head)
-	RingLog.Logf("ena: drained %d AENQ events; head=%d phase=%d",
-		processed, head, phase)
 }
 
 type adminSQ struct {
@@ -580,9 +503,8 @@ func (d *Device) AdminInit() error {
 	d.Write32(RegAENQBaseHi, uint32(uint64(aenqAddr)>>32))
 	aenqCaps := uint32(AENQDepth) | (uint32(AENQEntrySize) << 16)
 	d.Write32(RegAENQCaps, aenqCaps)
-	// Mark all AENQ slots initially available by bumping the head DB
-	// to q_depth.
-	d.Write32(RegAENQHeadDB, AENQDepth)
+	// The queue stays off until SetAENQConfig hands the device the
+	// slots, as in Linux (ena_com_admin_aenq_enable).
 
 	log.Printf("ena: admin init done. AQ@0x%x ACQ@0x%x AENQ@0x%x",
 		d.sq.dmaAddr, d.cq.dmaAddr, d.aenqAddr)

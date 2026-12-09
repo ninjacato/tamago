@@ -551,8 +551,13 @@ func (n *NIC) Run() error {
 		default:
 		}
 
+		// Reading the device's event queue here keeps it from filling
+		// up, whether Run is busy or woken by the watchdog.
+		n.dev.PollEvents()
+
 		if watchdogWoke {
 			watchdogWoke = false
+			n.dev.checkKeepAlive()
 			if n.rxCQ.Pending() || n.txCompletionPending() {
 				n.watchdogWork.Add(1)
 			}
