@@ -6,6 +6,7 @@ package ena
 import (
 	"encoding/binary"
 	"fmt"
+	"runtime"
 	"time"
 
 	"github.com/usbarmory/tamago/dma"
@@ -442,10 +443,10 @@ func (d *Device) GetAENQConfig() (supported, enabled uint32, err error) {
 }
 
 // SetHostAttrConfig issues SET_FEATURE(HOST_ATTR_CONFIG), handing the
-// device DMA pointers to a 4 KiB host-info page (we populate
-// ena_spec_version and leave the rest zero) and a zero-size debug area.
-// Must be called during init; CREATE_CQ fails with UNKNOWN_ERROR
-// if this hasn't run.
+// device DMA pointers to a 4 KiB host-info page (see allocHostInfo) and a
+// debug area. Call it right after AdminInit, before GetDeviceAttrs: the
+// device answers later commands according to what the page says, and
+// CREATE_CQ fails with UNKNOWN_ERROR if this hasn't run.
 //
 // Request body (struct ena_admin_set_feature_host_attr_desc at offset 20):
 //
@@ -606,26 +607,56 @@ func (d *Device) SetRSSIndirectionTable(logSize uint16, cqIdx uint16) error {
 	return nil
 }
 
+// What the driver tells the device about itself in the host information
+// page. The device adapts to it: it reports a different set of supported
+// features depending on the OS type, driver version and driver features,
+// and the devices of 6th-generation instance types (seen on c6a) refuse
+// CREATE_CQ with UNKNOWN_ERROR while the driver version is zero.
+//
+// The driver follows the Linux driver's use of the device, so it reports
+// Linux's OS type and the version of the Linux driver it was written
+// against.
+const (
+	hostOSTypeLinux = 1 // ENA_ADMIN_OS_LINUX
+	// major | minor<<8 | sub-minor<<16 (Linux driver 2.17.4).
+	hostDriverVersion = 2 | 17<<8 | 4<<16
+	// Optional driver features (driver_supported_features). None are
+	// reported. With ENA_ADMIN_HOST_INFO_INTERRUPT_MODERATION (bit 2)
+	// the c6a device adds interrupt moderation to its feature list;
+	// the moderation delays are off by default, so it is left out.
+	hostDriverFeatures = 0
+)
+
 // allocHostInfo reserves a 4 KiB physically-contiguous page and fills
-// ena_spec_version (struct ena_admin_host_info, field at offset 20 per
-// ena_admin_defs.h).
+// struct ena_admin_host_info (ena_admin_defs.h):
+//
+//	  0  u32 os_type
+//	  4  u8[128] os_dist_str
+//	132  u32 os_dist
+//	136  u8[32] kernel_ver_str
+//	168  u32 kernel_ver
+//	172  u32 driver_version
+//	176  u32 supported_network_features[2]
+//	184  u16 ena_spec_version      (major<<8 | minor)
+//	186  u16 bdf                   (bus<<8 | device<<3 | function)
+//	188  u16 num_cpus
+//	192  u32 driver_supported_features
 func (d *Device) allocHostInfo() (uint64, []byte, error) {
 	addr, buf := dma.Reserve(4096, 4096)
 	if addr == 0 {
 		return 0, nil, fmt.Errorf("dma.Reserve host_info")
 	}
 	zero(buf)
-	// Struct ena_admin_host_info layout (see ena_admin_defs.h:965):
-	//   0     u32 os_type              4 (any non-zero value accepted)
-	//   4     u8[128] os_dist_str
-	// 132     u32 os_dist
-	// 136     u8[32] kernel_ver_str
-	// 168     u32 kernel_ver
-	// 172     u32 driver_version
-	// 176     u32 supported_network_features[2]
-	// 184     u16 ena_spec_version      (major<<8 | minor)
-	binary.LittleEndian.PutUint32(buf[0:4], 4) // os_type = 4
+	binary.LittleEndian.PutUint32(buf[0:4], hostOSTypeLinux)
+	copy(buf[4:131], "TamaGo")
+	copy(buf[136:167], runtime.Version())
+	binary.LittleEndian.PutUint32(buf[172:176], hostDriverVersion)
 	binary.LittleEndian.PutUint16(buf[184:186], (2<<8)|0)
+	if d.PCI != nil {
+		binary.LittleEndian.PutUint16(buf[186:188], uint16(d.PCI.Bus)<<8|uint16(d.PCI.Slot)<<3)
+	}
+	binary.LittleEndian.PutUint16(buf[188:190], uint16(runtime.NumCPU()))
+	binary.LittleEndian.PutUint32(buf[192:196], hostDriverFeatures)
 	return uint64(addr), buf, nil
 }
 
