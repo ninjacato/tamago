@@ -113,8 +113,19 @@ const (
 
 // Reset reasons (enum ena_regs_reset_reason_types).
 const (
-	ResetNormal  = 0
-	ResetInitErr = 7
+	ResetNormal           = 0
+	ResetKeepAliveTimeout = 1
+	ResetAdminTimeout     = 2
+	ResetMissedTxComp     = 3
+	ResetInvalidRxReqID   = 4
+	ResetInvalidTxReqID   = 5
+	ResetInitErr          = 7
+	ResetUserTrigger      = 12
+	ResetGeneric          = 13
+	// The reason field holds four bits. Linux sends larger reasons, such
+	// as DEVICE_REQUEST (19), only to devices with the extended field
+	// and GENERIC to the rest; this driver always sends GENERIC.
+	resetReasonMax = 15
 )
 
 // SQ direction (enum ena_admin_sq_direction).

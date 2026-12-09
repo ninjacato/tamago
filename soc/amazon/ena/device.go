@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -44,11 +45,29 @@ type Device struct {
 	aenqPhase   uint8  // 1 for first pass
 	events      eventState
 
-	// Readless MMIO: when non-nil, Read32 uses the indirect DMA
-	// response path. See ReadlessInit / readlessRead.
-	readlessResp     []byte // 8-byte struct: u16 req_id, u16 reg_off, u32 reg_val
+	// Readless MMIO: while readless is set, Read32 uses the indirect
+	// DMA response path. See ReadlessInit / readlessRead. The buffer is
+	// kept while the path is switched off, for the next reset.
+	readless         atomic.Bool
+	readlessMu       sync.Mutex
+	readlessBuf      []byte // 8-byte struct: u16 req_id, u16 reg_off, u32 reg_val
 	readlessRespPhys uint64
 	readlessSeq      uint16
+
+	// What the driver has configured, to be configured again after a
+	// reset. See reset.go.
+	hostAttr     bool
+	hostInfoAddr uint64
+	debugAddr    uint64
+	aenqSet      bool
+	aenqGroups   uint32
+	mtu          uint32
+
+	// resetReason is a pending reset request: the reason plus one, zero
+	// for none.
+	resetReason   atomic.Uint32
+	resets        atomic.Uint64
+	resetFailures atomic.Uint64
 }
 
 type adminSQ struct {
@@ -292,7 +311,7 @@ func (d *Device) SetMSIXVector(n int, vector uint8) error {
 // transitions (including TX servicing) on the readless handshake
 // having been observed.
 func (d *Device) Read32(off uintptr) uint32 {
-	if d.readlessResp != nil {
+	if d.readless.Load() {
 		return d.readlessRead(uint16(off))
 	}
 	return read32(d.base + off)
@@ -312,10 +331,12 @@ func (d *Device) Read32(off uintptr) uint32 {
 // the MMIO write was racing with the device's DMA response, causing
 // the evicted sentinel to overwrite the device's req_id.
 func (d *Device) readlessRead(off uint16) uint32 {
+	d.readlessMu.Lock()
+	defer d.readlessMu.Unlock()
 	d.readlessSeq++
 	seq := d.readlessSeq
 
-	respAddr := uintptr(unsafe.Pointer(&d.readlessResp[0]))
+	respAddr := uintptr(unsafe.Pointer(&d.readlessBuf[0]))
 
 	// Write sentinel to req_id.
 	write16(respAddr, seq+0xDEAD)
@@ -353,7 +374,7 @@ func (d *Device) readlessRead(off uint16) uint32 {
 // Must be called AFTER Reset: Reset clears the RESP_LO/HI registers
 // so readless registration must happen after every reset.
 func (d *Device) ReadlessInit() error {
-	if d.readlessResp == nil {
+	if d.readlessBuf == nil {
 		// Align to 64-byte cache line just to rule out alignment
 		// surprises. Device spec says the addr just needs to be the
 		// address of an 8-byte struct, but some firmwares are picky.
@@ -366,8 +387,9 @@ func (d *Device) ReadlessInit() error {
 			buf[i] = 0
 		}
 		d.readlessRespPhys = uint64(addr)
-		d.readlessResp = buf
+		d.readlessBuf = buf
 	}
+	d.readless.Store(true)
 	// (Re)register the physical address with the device.
 	// Register phys+0 as the response address. The device writes an
 	// 8-byte struct: [u16 req_id, u16 reg_off, u32 reg_val].
@@ -379,7 +401,7 @@ func (d *Device) ReadlessInit() error {
 
 // DisableReadless switches Read32 back to direct MMIO loads.
 func (d *Device) DisableReadless() {
-	d.readlessResp = nil
+	d.readless.Store(false)
 }
 
 // Write32 stores v in the 32-bit MMIO register at offset off.
@@ -407,14 +429,19 @@ func (d *Device) ReadCapabilities() {
 	}
 }
 
-// Reset performs the standard ENA reset dance.
+// Reset performs the standard ENA reset dance. A device that reports a
+// fatal error is reset all the same, as in Linux: the reset is what clears
+// the error.
 func (d *Device) Reset(reason uint32) error {
 	sts := d.Read32(RegDevSts)
 	if sts&DevStsReady == 0 {
 		return fmt.Errorf("not ready, DEV_STS=0x%08x", sts)
 	}
 	if sts&DevStsFatalError != 0 {
-		return fmt.Errorf("fatal error, DEV_STS=0x%08x", sts)
+		log.Printf("ena: resetting a device that reports a fatal error, DEV_STS=0x%08x", sts)
+	}
+	if reason > resetReasonMax {
+		reason = ResetGeneric
 	}
 
 	val := uint32(DevCtlReset) | (reason << DevCtlResReasonSh)
@@ -422,7 +449,7 @@ func (d *Device) Reset(reason uint32) error {
 
 	// Reset clears MMIO_RESP_LO/HI; re-register the readless DMA
 	// address so subsequent Read32 calls use the indirect path.
-	if d.readlessResp != nil {
+	if d.readless.Load() {
 		write32(d.base+RegMMIORespLo, uint32(d.readlessRespPhys))
 		write32(d.base+RegMMIORespHi, uint32(d.readlessRespPhys>>32))
 	}
@@ -455,29 +482,28 @@ func (d *Device) pollReg(reg uintptr, mask, want uint32, timeout time.Duration) 
 
 // AdminInit allocates DMA for the admin SQ/CQ and the AENQ, programs
 // their base addresses and caps into the device. Must be called
-// after Reset.
+// after Reset. After a later reset it starts the same memory over.
 func (d *Device) AdminInit() error {
-	sqAddr, sqBuf := dma.Reserve(AdminQueueDepth*SQEntrySize, 4096)
-	if sqAddr == 0 {
-		return fmt.Errorf("dma.Reserve SQ")
+	if d.sq == nil {
+		sqAddr, sqBuf := dma.Reserve(AdminQueueDepth*SQEntrySize, 4096)
+		if sqAddr == 0 {
+			return fmt.Errorf("dma.Reserve SQ")
+		}
+		d.sq = &adminSQ{dmaAddr: uint64(sqAddr), entries: sqBuf}
 	}
-	zero(sqBuf)
-	d.sq = &adminSQ{
-		dmaAddr: uint64(sqAddr),
-		entries: sqBuf,
-		phase:   1,
-	}
+	zero(d.sq.entries)
+	d.sq.tail, d.sq.phase = 0, 1
 
-	cqAddr, cqBuf := dma.Reserve(AdminQueueDepth*CQEntrySize, 4096)
-	if cqAddr == 0 {
-		return fmt.Errorf("dma.Reserve CQ")
+	if d.cq == nil {
+		cqAddr, cqBuf := dma.Reserve(AdminQueueDepth*CQEntrySize, 4096)
+		if cqAddr == 0 {
+			return fmt.Errorf("dma.Reserve CQ")
+		}
+		d.cq = &adminCQ{dmaAddr: uint64(cqAddr), entries: cqBuf}
 	}
-	zero(cqBuf)
-	d.cq = &adminCQ{
-		dmaAddr: uint64(cqAddr),
-		entries: cqBuf,
-		phase:   1,
-	}
+	zero(d.cq.entries)
+	d.cq.head, d.cq.phase = 0, 1
+	d.cmdID = 0
 
 	d.Write32(RegAQBaseLo, uint32(d.sq.dmaAddr))
 	d.Write32(RegAQBaseHi, uint32(d.sq.dmaAddr>>32))
@@ -490,13 +516,16 @@ func (d *Device) AdminInit() error {
 	d.Write32(RegACQCaps, acqCaps)
 
 	// AENQ.
-	aenqAddr, aenqBuf := dma.Reserve(AENQDepth*AENQEntrySize, 4096)
-	if aenqAddr == 0 {
-		return fmt.Errorf("dma.Reserve AENQ")
+	if d.aenqEntries == nil {
+		addr, buf := dma.Reserve(AENQDepth*AENQEntrySize, 4096)
+		if addr == 0 {
+			return fmt.Errorf("dma.Reserve AENQ")
+		}
+		d.aenqAddr = addr
+		d.aenqEntries = buf
 	}
-	zero(aenqBuf)
-	d.aenqAddr = aenqAddr
-	d.aenqEntries = aenqBuf
+	aenqAddr := d.aenqAddr
+	zero(d.aenqEntries)
 	d.aenqHead = uint32(AENQDepth)
 	d.aenqPhase = 1
 	d.Write32(RegAENQBaseLo, uint32(aenqAddr))
@@ -590,6 +619,9 @@ func (d *Device) AdminCmdExt(cmd []byte) (response []byte, status uint8, extStat
 			return resp, status, extStatus, nil
 		}
 		if time.Now().After(deadline) {
+			// The queue is out of step with the device from here
+			// on; only a reset puts that right.
+			d.RequestReset(ResetAdminTimeout)
 			return nil, 0, 0, fmt.Errorf("admin cmd timeout after %v (cid=%d, cqe[0:4]=0x%08x)",
 				d.AdminCmdTO, cid, w0)
 		}

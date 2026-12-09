@@ -74,18 +74,25 @@ type Events struct {
 	LinkKnown bool
 	LinkUp    bool
 
-	// LastKeepAlive is zero until the first keep-alive. The device sends
-	// one every second once the driver has enabled the group.
+	// LastKeepAlive is when the last keep-alive arrived or, before the
+	// first one, when the driver enabled the group, at boot or after a
+	// reset. The device sends one every second. It is zero while the
+	// group is not enabled.
 	LastKeepAlive time.Time
 	// RxDrops and TxDrops are the device's drop counts as of the last
 	// keep-alive.
 	RxDrops uint64
 	TxDrops uint64
+
+	// Resets counts the times the driver reset the device to recover
+	// it, ResetFailures the attempts that failed.
+	Resets        uint64
+	ResetFailures uint64
 }
 
-// KeepAliveOverdue reports whether keep-alives have started and the last
-// one is older than KeepAliveTimeout: the device, or the driver's polling
-// of it, has stopped.
+// KeepAliveOverdue reports whether keep-alives are enabled and the last one
+// is older than KeepAliveTimeout: the device, or the driver's polling of
+// it, has stopped.
 func (e Events) KeepAliveOverdue() bool {
 	return !e.LastKeepAlive.IsZero() && time.Since(e.LastKeepAlive) > KeepAliveTimeout
 }
@@ -107,6 +114,9 @@ func (d *Device) Events() Events {
 		LinkUp:    s.linkUp.Load(),
 		RxDrops:   s.rxDrops.Load(),
 		TxDrops:   s.txDrops.Load(),
+
+		Resets:        d.resets.Load(),
+		ResetFailures: d.resetFailures.Load(),
 	}
 	if t := s.lastKeepAlive.Load(); t != 0 {
 		e.LastKeepAlive = time.Unix(0, t)
@@ -119,8 +129,8 @@ func (d *Device) Events() Events {
 // queued it costs one memory read.
 //
 // It must not be called concurrently with itself; NIC.Run calls it on every
-// pass. The driver only records and logs: it does not act on a fatal error
-// or a reset request, because it has no path to reset a running device.
+// pass. A fatal error or a reset request from the device makes it request a
+// reset, which Run carries out (see reset.go).
 func (d *Device) PollEvents() int {
 	if d.aenqEntries == nil {
 		return 0
@@ -178,16 +188,9 @@ func (d *Device) handleEvent(group, syndrome uint16, data []byte) {
 			log.Printf("ena: link is %s", map[bool]string{true: "up", false: "down"}[up])
 		}
 	case aenqFatalError, aenqDeviceRequestReset:
-		log.Printf("ena: device reported %s, syndrome %d; the driver cannot reset the device, restart the instance if traffic stops",
-			aenqGroupNames[group], syndrome)
+		log.Printf("ena: device reported %s, syndrome %d", aenqGroupNames[group], syndrome)
+		d.RequestReset(ResetGeneric)
 	default:
 		RingLog.Logf("ena: event %s, syndrome %d", aenqGroupNames[group], syndrome)
-	}
-}
-
-// checkKeepAlive logs once when keep-alives have stopped arriving.
-func (d *Device) checkKeepAlive() {
-	if d.Events().KeepAliveOverdue() && !d.events.overdue.Swap(true) {
-		log.Printf("ena: no keep-alive from the device for %v", KeepAliveTimeout)
 	}
 }

@@ -105,14 +105,16 @@ func (d *Device) CreateIOCQ(cq *IOCQ) error {
 		return fmt.Errorf("cq entry word must be 2, 4, or 8, got %d", cq.EntryWord)
 	}
 
-	cqSize := int(cq.Depth) * cq.EntryWord * 4
-	addr, buf := dma.Reserve(cqSize, 4096)
-	if addr == 0 {
-		return fmt.Errorf("dma.Reserve io cq (%d bytes)", cqSize)
+	// A queue created again after a device reset keeps its memory.
+	if cqSize := int(cq.Depth) * cq.EntryWord * 4; len(cq.Entries) != cqSize {
+		addr, buf := dma.Reserve(cqSize, 4096)
+		if addr == 0 {
+			return fmt.Errorf("dma.Reserve io cq (%d bytes)", cqSize)
+		}
+		cq.DMAAddr = uint64(addr)
+		cq.Entries = buf
 	}
-	zero(buf)
-	cq.DMAAddr = uint64(addr)
-	cq.Entries = buf
+	zero(cq.Entries)
 	cq.Head = 0
 	cq.Phase = 1
 
@@ -207,14 +209,16 @@ func (d *Device) CreateIOSQ(sq *IOSQ) error {
 		return fmt.Errorf("sq entry size must be 16 bytes, got %d", sq.EntrySize)
 	}
 
-	sqSize := int(sq.Depth) * sq.EntrySize
-	addr, buf := dma.Reserve(sqSize, 4096)
-	if addr == 0 {
-		return fmt.Errorf("dma.Reserve io sq (%d bytes)", sqSize)
+	if sqSize := int(sq.Depth) * sq.EntrySize; len(sq.Entries) != sqSize {
+		addr, buf := dma.Reserve(sqSize, 4096)
+		if addr == 0 {
+			return fmt.Errorf("dma.Reserve io sq (%d bytes)", sqSize)
+		}
+		sq.DMAAddr = uint64(addr)
+		sq.Entries = buf
 	}
-	zero(buf)
-	sq.DMAAddr = uint64(addr)
-	sq.Entries = buf
+	zero(sq.Entries)
+	sq.LastDoorbellTail = 0
 	sq.Tail = 0
 	sq.Phase = 1
 

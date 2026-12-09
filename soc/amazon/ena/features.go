@@ -6,6 +6,7 @@ package ena
 import (
 	"encoding/binary"
 	"fmt"
+	"time"
 
 	"github.com/usbarmory/tamago/dma"
 )
@@ -155,6 +156,12 @@ func (d *Device) SetAENQConfig(enabledGroups uint32) error {
 	// the device never produced an event.
 	if d.aenqEntries != nil && d.aenqHead == AENQDepth {
 		d.Write32(RegAENQHeadDB, AENQDepth)
+	}
+	d.aenqSet, d.aenqGroups = true, enabledGroups
+	if enabledGroups&AENQGroupKeepAlive != 0 {
+		// The first keep-alive is due within a second of now.
+		d.events.lastKeepAlive.Store(time.Now().UnixNano())
+		d.events.overdue.Store(false)
 	}
 	return nil
 }
@@ -389,6 +396,7 @@ func (d *Device) SetMTU(mtu uint32) error {
 		return fmt.Errorf("SET_FEATURE(MTU=%d) status=%d (%s) ext=0x%x",
 			mtu, status, adminStatusName(status), ext)
 	}
+	d.mtu = mtu
 	return nil
 }
 
@@ -445,18 +453,23 @@ func (d *Device) GetAENQConfig() (supported, enabled uint32, err error) {
 //	 8  debug_ba        (8 B mem_addr)
 //	16  u32 debug_area_size
 func (d *Device) SetHostAttrConfig() error {
-	infoAddr, _, err := d.allocHostInfo()
-	if err != nil {
-		return err
+	if d.hostInfoAddr == 0 {
+		infoAddr, _, err := d.allocHostInfo()
+		if err != nil {
+			return err
+		}
+		// Allocate a small debug area. The device rejects this command
+		// with ILLEGAL_PARAMETER when debug_ba is 0, even if
+		// debug_area_size is also 0 — so give it a real page.
+		dbgAddr, dbgBuf := dma.Reserve(4096, 4096)
+		if dbgAddr == 0 {
+			return fmt.Errorf("dma.Reserve debug area")
+		}
+		zero(dbgBuf)
+		d.hostInfoAddr, d.debugAddr = infoAddr, uint64(dbgAddr)
 	}
-	// Allocate a small debug area. The device rejects this command
-	// with ILLEGAL_PARAMETER when debug_ba is 0, even if
-	// debug_area_size is also 0 — so give it a real page.
-	dbgAddr, dbgBuf := dma.Reserve(4096, 4096)
-	if dbgAddr == 0 {
-		return fmt.Errorf("dma.Reserve debug area")
-	}
-	zero(dbgBuf)
+	// The same pages are handed over again after a reset.
+	infoAddr, dbgAddr := d.hostInfoAddr, d.debugAddr
 	const dbgSize = 4096
 
 	cmd := make([]byte, SQEntrySize)
@@ -482,6 +495,7 @@ func (d *Device) SetHostAttrConfig() error {
 		return fmt.Errorf("SET_FEATURE(HOST_ATTR_CONFIG) status=%d (%s) ext=0x%x cmd[0:40]=%x",
 			status, adminStatusName(status), ext, cmd[:40])
 	}
+	d.hostAttr = true
 	return nil
 }
 
@@ -546,6 +560,7 @@ func (d *Device) SetRSSIndirectionTable(logSize uint16, cqIdx uint16) error {
 	if addr == 0 {
 		return fmt.Errorf("dma.Reserve rss indir %d B", tblBytes)
 	}
+	defer dma.Release(addr)
 	zero(buf)
 	for i := 0; i < entries; i++ {
 		binary.LittleEndian.PutUint16(buf[i*entryBytes:], cqIdx)
@@ -588,7 +603,6 @@ func (d *Device) SetRSSIndirectionTable(logSize uint16, cqIdx uint16) error {
 		return fmt.Errorf("SET_FEATURE(RSS_INDIRECT) status=%d (%s) ext=0x%x",
 			status, adminStatusName(status), ext)
 	}
-	_ = buf // keep alive until the device reads it
 	return nil
 }
 

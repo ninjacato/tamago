@@ -45,12 +45,13 @@ type NIC struct {
 	// index. The next entry to use is tracked by txNext and each
 	// completion frees its own slot. The pool is sized the same as the
 	// SQ depth so enqueues don't wait until the ring is full.
-	txMu      sync.Mutex // serializes TX submissions and completion reclamation
-	txBufs    []txBuf
-	txNext    uint16
-	txPending bool // descriptors posted since the last doorbell, protected by txMu
-	txStalled bool // the last send timed out on a full ring, protected by txMu
-	txDrops   atomic.Uint64
+	txMu       sync.Mutex // serializes TX submissions and completion reclamation
+	txBufs     []txBuf
+	txNext     uint16
+	txPending  bool // descriptors posted since the last doorbell, protected by txMu
+	txStalled  bool // the last send timed out on a full ring, protected by txMu
+	txInFlight int  // frames posted and not completed, protected by txMu
+	txDrops    atomic.Uint64
 
 	rxPackets   atomic.Uint64
 	rxOversize  atomic.Uint64
@@ -66,6 +67,13 @@ type NIC struct {
 	watchdogWork  atomic.Uint64
 	stop          chan struct{}
 	stopOnce      sync.Once
+
+	// Device recovery, used only by Run. See reset.go.
+	cfg                NICConfig
+	unconfirmed        int // resets since the last keep-alive
+	keepAlivesAtReset  uint64
+	txCompletedAtCheck uint64
+	txStuckFor         time.Duration
 }
 
 type rxBuf struct {
@@ -151,7 +159,65 @@ func NewNIC(dev *Device, cfg NICConfig) (*NIC, error) {
 		cfg.TxBufSize = defaultBufSize
 	}
 
-	n := &NIC{dev: dev, stop: make(chan struct{}), ioInterrupts: cfg.IOInterrupts}
+	n := &NIC{dev: dev, stop: make(chan struct{}), ioInterrupts: cfg.IOInterrupts, cfg: cfg}
+
+	// One buffer per ring slot in each direction. A receive buffer stays
+	// with its slot, which is also its request ID; QueueTxParts copies
+	// each frame into the next free transmit buffer.
+	n.rxBufs = make([]rxBuf, cfg.RxDepth)
+	for i := range n.rxBufs {
+		addr, buf := dma.Reserve(int(cfg.RxBufSize), 64)
+		if addr == 0 {
+			return nil, fmt.Errorf("dma.Reserve RX buf %d", i)
+		}
+		n.rxBufs[i] = rxBuf{phys: uint64(addr), buf: buf}
+	}
+	n.txBufs = make([]txBuf, cfg.TxDepth)
+	for i := range n.txBufs {
+		addr, buf := dma.Reserve(int(cfg.TxBufSize), 64)
+		if addr == 0 {
+			return nil, fmt.Errorf("dma.Reserve TX buf %d", i)
+		}
+		n.txBufs[i] = txBuf{phys: uint64(addr), buf: buf}
+	}
+
+	n.txCQ = &IOCQ{
+		Depth:     cfg.TxDepth,
+		EntryWord: 2, // 8 B tx_cdesc
+		Dir:       SQDirectionTX,
+	}
+	// HEAD and HEAD_ON_DEMAND completion policies both fail with
+	// CREATE_SQ status=6 (UNKNOWN_ERROR), so DESC (one CQE per
+	// descriptor) is the only supported option.
+	n.txSQ = &IOSQ{
+		TracePackets: cfg.TracePackets,
+		Depth:        cfg.TxDepth,
+		Dir:          SQDirectionTX,
+		Placement:    PlacementHost,
+	}
+	n.rxCQ = &IOCQ{
+		Depth:     cfg.RxDepth,
+		EntryWord: 4, // 16 B rx_cdesc_base
+		Dir:       SQDirectionRX,
+	}
+	n.rxSQ = &IOSQ{
+		TracePackets: cfg.TracePackets,
+		Depth:        cfg.RxDepth,
+		Dir:          SQDirectionRX,
+		Placement:    PlacementHost,
+	}
+
+	if err := n.setupQueues(); err != nil {
+		return nil, err
+	}
+	return n, nil
+}
+
+// setupQueues creates the device's I/O queues and hands it every receive
+// buffer. NewNIC calls it, and reset calls it again after a device reset,
+// when the queues are gone from the device but their memory is still ours.
+func (n *NIC) setupQueues() error {
+	dev, cfg := n.dev, n.cfg
 
 	// MSI-X vectors: admin/AENQ owns 0, IO rings start at 1. Some
 	// drivers share a single vector between a ring's TX and RX CQs;
@@ -166,7 +232,7 @@ func NewNIC(dev *Device, cfg NICConfig) (*NIC, error) {
 	const adminVec uint32 = 0
 	for _, vec := range []uint32{adminVec, txVec, rxVec} {
 		if err := dev.SetMSIXVector(int(vec), MSIXVectorBase+uint8(vec)); err != nil {
-			return nil, fmt.Errorf("program MSI-X vector %d: %w", vec, err)
+			return fmt.Errorf("program MSI-X vector %d: %w", vec, err)
 		}
 	}
 	log.Printf("ena.NIC: MSI-X entries pre-programmed (admin=IDT%d, tx=IDT%d, rx=IDT%d)",
@@ -175,53 +241,30 @@ func NewNIC(dev *Device, cfg NICConfig) (*NIC, error) {
 	// Create TX CQ/SQ first. Setting up TX before RX also makes the
 	// TX CQ's interrupt-unmask register available as the "shared
 	// MSI-X" unmask point that both directions rely on.
-	n.txCQ = &IOCQ{
-		Depth:     cfg.TxDepth,
-		EntryWord: 2, // 8 B tx_cdesc
-		Dir:       SQDirectionTX,
-		MSIX:      txVec,
-	}
+	n.txCQ.MSIX = txVec
 	if err := dev.CreateIOCQ(n.txCQ); err != nil {
-		return nil, fmt.Errorf("CreateIOCQ(TX): %w", err)
+		return fmt.Errorf("CreateIOCQ(TX): %w", err)
 	}
 	n.txCQ.SetNUMA(0)
-	// HEAD and HEAD_ON_DEMAND completion policies both fail with
-	// CREATE_SQ status=6 (UNKNOWN_ERROR), so DESC (one CQE per
-	// descriptor) is the only supported option.
-	n.txSQ = &IOSQ{
-		TracePackets: cfg.TracePackets,
-		Depth:        cfg.TxDepth,
-		Dir:          SQDirectionTX,
-		Placement:    PlacementHost,
-		CQIdx:        n.txCQ.Idx,
-	}
+	n.txSQ.CQIdx = n.txCQ.Idx
 	if err := dev.CreateIOSQ(n.txSQ); err != nil {
-		return nil, fmt.Errorf("CreateIOSQ(TX): %w", err)
+		return fmt.Errorf("CreateIOSQ(TX): %w", err)
 	}
 
-	n.rxCQ = &IOCQ{
-		Depth:     cfg.RxDepth,
-		EntryWord: 4, // 16 B rx_cdesc_base
-		Dir:       SQDirectionRX,
-		MSIX:      rxVec,
-	}
+	n.rxCQ.MSIX = rxVec
 	if err := dev.CreateIOCQ(n.rxCQ); err != nil {
-		return nil, fmt.Errorf("CreateIOCQ(RX): %w", err)
+		return fmt.Errorf("CreateIOCQ(RX): %w", err)
 	}
 	n.rxCQ.SetNUMA(0)
-
-	n.rxSQ = &IOSQ{
-		TracePackets: cfg.TracePackets,
-		Depth:        cfg.RxDepth,
-		Dir:          SQDirectionRX,
-		Placement:    PlacementHost,
-		CQIdx:        n.rxCQ.Idx,
-	}
+	n.rxSQ.CQIdx = n.rxCQ.Idx
 	if err := dev.CreateIOSQ(n.rxSQ); err != nil {
-		return nil, fmt.Errorf("CreateIOSQ(RX): %w", err)
+		return fmt.Errorf("CreateIOSQ(RX): %w", err)
 	}
-
-	// (MSI-X table entries were programmed above, before CREATE_CQ.)
+	if int(n.rxSQ.Depth) != len(n.rxBufs) || int(n.txSQ.Depth) != len(n.txBufs) ||
+		n.rxCQ.Depth != n.rxSQ.Depth || n.txCQ.Depth != n.txSQ.Depth {
+		return fmt.Errorf("device changed the queue depths: rx %d/%d, tx %d/%d",
+			n.rxSQ.Depth, n.rxCQ.Depth, n.txSQ.Depth, n.txCQ.Depth)
+	}
 
 	// Fill every RSS indirection-table slot with our RX *SQ's* device
 	// index (NOT the CQ's). Despite the struct field being named
@@ -246,19 +289,13 @@ func NewNIC(dev *Device, cfg NICConfig) (*NIC, error) {
 			logSize, 1<<logSize, n.rxSQ.Idx)
 	}
 
-	// Pre-allocate the RX buffer pool and post one descriptor per slot.
-	n.rxBufs = make([]rxBuf, cfg.RxDepth)
-	for i := uint16(0); i < cfg.RxDepth; i++ {
-		addr, buf := dma.Reserve(int(cfg.RxBufSize), 64)
-		if addr == 0 {
-			return nil, fmt.Errorf("dma.Reserve RX buf %d", i)
-		}
-		n.rxBufs[i] = rxBuf{phys: uint64(addr), buf: buf}
-		n.rxSQ.PostRxDesc(uint64(addr), cfg.RxBufSize, i)
+	// Post one receive descriptor per buffer.
+	for i := range n.rxBufs {
+		n.rxSQ.PostRxDesc(n.rxBufs[i].phys, cfg.RxBufSize, uint16(i))
 	}
 	n.rxSQ.RingDoorbell()
 	log.Printf("ena.NIC: RX SQ primed with %d descriptors; doorbell=%d",
-		cfg.RxDepth, n.rxSQ.Tail)
+		len(n.rxBufs), n.rxSQ.Tail)
 	if cfg.RxIntrDelay != 0 || cfg.TxIntrDelay != 0 {
 		unit, err := dev.InterruptDelayResolution()
 		if err != nil || unit == 0 {
@@ -271,19 +308,7 @@ func NewNIC(dev *Device, cfg NICConfig) (*NIC, error) {
 		}
 	}
 	unmaskIntrCQ(n.rxCQ)
-
-	// TX pool: one physically-contiguous buffer per slot. QueueTxParts
-	// copies the frame into the next available one.
-	n.txBufs = make([]txBuf, cfg.TxDepth)
-	for i := uint16(0); i < cfg.TxDepth; i++ {
-		addr, buf := dma.Reserve(int(cfg.TxBufSize), 64)
-		if addr == 0 {
-			return nil, fmt.Errorf("dma.Reserve TX buf %d", i)
-		}
-		n.txBufs[i] = txBuf{phys: uint64(addr), buf: buf}
-	}
-
-	return n, nil
+	return nil
 }
 
 // Tx copies frame into the next TX slot, posts a descriptor and rings the
@@ -362,6 +387,7 @@ func (n *NIC) QueueTxParts(prefix []byte, fragments [][]byte) bool {
 	buf.used = true
 	n.txSQ.PostTxDesc(buf.phys, uint16(size), slot)
 	n.txNext++
+	n.txInFlight++
 	n.txPending = true
 	n.txPackets.Add(1)
 	n.txMu.Unlock()
@@ -453,6 +479,7 @@ func (n *NIC) reclaimTx() int {
 		reaped++
 	}
 	if reaped > 0 {
+		n.txInFlight = max(n.txInFlight-reaped, 0)
 		n.txCompleted.Add(uint64(reaped))
 		if n.ioInterrupts == nil {
 			unmaskIntrCQ(n.txCQ)
@@ -509,8 +536,9 @@ func (n *NIC) Stop() {
 }
 
 // Run is a blocking poll loop that drains RX completions (and
-// opportunistically TX completions) until Stop is called. Returns
-// only on unrecoverable error.
+// opportunistically TX completions) until Stop is called. It resets a
+// device that fails (see reset.go) and returns an error only when resetting
+// does not bring the device back.
 //
 // RX completions are handled in batches of up to rxBudget. Buffers are
 // reposted as they are consumed, but the RX doorbell is only written once
@@ -536,6 +564,9 @@ func (n *NIC) Run() error {
 	var owed uint16 // reposted descriptors the device hasn't been told about
 	var idlePolls int
 
+	check := time.NewTicker(checkInterval)
+	defer check.Stop()
+
 	var watchdog *time.Timer
 	watchdogInterval := watchdogMin
 	watchdogWoke := false
@@ -548,6 +579,8 @@ func (n *NIC) Run() error {
 		select {
 		case <-n.stop:
 			return nil
+		case <-check.C:
+			n.check()
 		default:
 		}
 
@@ -555,9 +588,18 @@ func (n *NIC) Run() error {
 		// up, whether Run is busy or woken by the watchdog.
 		n.dev.PollEvents()
 
+		if n.dev.resetReason.Load() != 0 {
+			if err := n.recover(); err != nil {
+				return err
+			}
+			// The receive ring is full again and the queues start
+			// from zero.
+			owed, idlePolls = 0, 0
+			continue
+		}
+
 		if watchdogWoke {
 			watchdogWoke = false
-			n.dev.checkKeepAlive()
 			if n.rxCQ.Pending() || n.txCompletionPending() {
 				n.watchdogWork.Add(1)
 			}
@@ -567,14 +609,14 @@ func (n *NIC) Run() error {
 		work := 0
 		for work < rxBudget {
 			reqID, length, whole, ok, err := n.rxCQ.PollRxCompletion()
-			if err != nil {
-				return fmt.Errorf("RX cqe: %w", err)
+			if err != nil || (ok && int(reqID) >= len(n.rxBufs)) {
+				// The queue cannot be trusted from here on.
+				log.Printf("ena.NIC: bad RX completion: request ID %d, err %v", reqID, err)
+				n.dev.RequestReset(ResetInvalidRxReqID)
+				break
 			}
 			if !ok {
 				break
-			}
-			if int(reqID) >= len(n.rxBufs) {
-				return fmt.Errorf("RX completion has invalid request ID %d", reqID)
 			}
 			work++
 			n.rxPackets.Add(1)
@@ -667,6 +709,8 @@ func (n *NIC) Run() error {
 			return nil
 		case <-n.ioInterrupts:
 			n.irqWakes.Add(1)
+		case <-check.C:
+			n.check()
 		case <-watchdog.C:
 			n.watchdogWakes.Add(1)
 			watchdogWoke = true
